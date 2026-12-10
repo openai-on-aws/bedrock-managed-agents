@@ -4,7 +4,7 @@
 1. Creates a Python virtual environment at ./.venv (safe to re-run; the
    existing venv is reused if present).
 2. Installs/upgrades the dependencies from requirements.txt into it
-   (openai[bedrock] + boto3 + aws-bedrock-token-generator). This step needs
+   (openai[bedrock] + boto3). This step needs
    network access to PyPI.
 
 Supported Python: 3.12 or newer (checked below before the venv is created).
@@ -14,7 +14,7 @@ changes. After it finishes, activate the venv and run a lab script directly:
 
     source .venv/bin/activate                 # macOS / Linux
     .\\.venv\\Scripts\\Activate.ps1             # Windows (PowerShell)
-    python labs/lab-01-run-on-runtime/run_on_runtime.py "Hello, BMA!"
+    python labs/lab-01-run-on-runtime/run_on_runtime.py "Hello, BMA\\!"
 
 Usage:
     python setup.py                 # create or reuse ./.venv, install deps
@@ -153,7 +153,7 @@ def main() -> int:
                 "  1. Activate the virtual environment:",
                 f"       {activation_command()}",
                 "  2. Run a lab script, for example:",
-                '       python labs/lab-01-run-on-runtime/run_on_runtime.py "Hello, BMA!"',
+                '       python labs/lab-01-run-on-runtime/run_on_runtime.py "Hello, BMA\\!"',
                 "",
                 "Each lab has its own README.md explaining what to run and what to expect.",
             ]

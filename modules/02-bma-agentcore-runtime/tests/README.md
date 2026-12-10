@@ -21,5 +21,10 @@ What they lock down:
 - **IAM scope matcher** (`preflight.py`) — an Allow must be scoped to *your*
   exact Runtime (so `runtime/rt-1` never passes for `runtime/rt-10`), and a
   `Deny` wins over an `Allow`.
-- **Profile-bound credential provider** (`bma_common.py`) — the bearer token
-  is minted under the AWS profile you selected, not the ambient default chain.
+- **Role tag check** (`preflight.py`) — a session role without the
+  `ManagedAgentsExecutionRole=enabled` tag fails the preflight, because BMA
+  will not assume it.
+- **Missing-dependency diagnostic** (`preflight.py`) — with `boto3` and
+  `openai` blocked, `--help` still works and the preflight prints its
+  "re-run setup.py" NEXT ACTION and exits 1, instead of crashing with
+  `ModuleNotFoundError`.

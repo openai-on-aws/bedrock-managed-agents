@@ -1,7 +1,7 @@
-# Getting started with Amazon Bedrock Managed Agents (powered by OpenAI)
+# Getting started with Amazon Bedrock Managed Agents for OpenAI
 
-A hands-on, beginner-first learning repo for **Amazon Bedrock Managed Agents
-(BMA), powered by OpenAI**. It starts from the basics and builds up, one module
+A hands-on, beginner-first learning repo for **Amazon Bedrock Managed Agents for OpenAI
+(BMA)**. It starts from the basics and builds up, one module
 at a time. It covers Module 1 (running agents with **no execution
 environment**, `environment: {"type": "none"}`) and Module 2 (running agents on
 an **AgentCore Runtime**, where the agent executes commands in a managed
@@ -20,6 +20,12 @@ the orchestration loop yourself. You describe the agent and send input; AWS runs
 the turn, calls the model, optionally runs tools, and stores the conversation
 for you. A few terms you will see throughout this repo:
 
+- **Agent** — the configuration that defines how an agent behaves: the model,
+  its instructions, and optionally tools and the IAM role it runs as. You can
+  describe an agent inline each time you create a session, or save it once with
+  the `/agents` API and start sessions from its agent id (`agent_id`). A session
+  copies the agent's configuration when it is created, so later changes to a
+  saved agent do not affect existing sessions.
 - **Session** — the durable, server-side container for one agent conversation.
   It holds the agent definition (model + instructions) and the full history.
   Sessions are addressed by a session id (e.g. `sess_abc123`) and are never
@@ -39,12 +45,29 @@ for you. A few terms you will see throughout this repo:
 - **Execution environment** — where the agent's tools/code run. BMA offers three
   options:
   - `none` — no execution environment; the agent reasons and calls model
-    inference (and remote MCP tools) only. **This repo focuses on `none` for
-    now.**
-  - `self-hosted` — you host the execution environment.
-  - AgentCore Runtime — AWS runs the execution environment for you.
+    inference (and remote MCP tools) only. **Module 1 covers this.**
+  - `self-hosted` — you host the execution environment. (Not covered here.)
+  - AgentCore Runtime — AWS runs the execution environment for you. **Module 2
+    covers this.**
 
 See [BMA documentation](https://docs.aws.amazon.com/bedrock/latest/userguide/bedrock-managed-agents-openai.html) for details
+## Get the code
+
+The labs are Python scripts that you run from a local copy of this repository,
+so clone it first. Every command in the modules assumes you are inside the
+cloned folder, and the module paths are relative to it. You need
+[Git](https://git-scm.com/downloads).
+
+```bash
+git clone https://github.com/openai-on-aws/bedrock-managed-agents.git
+cd bedrock-managed-agents
+```
+
+Then go to the module you want, for example
+`cd modules/01-bma-environment-none`, and follow its README. If you cannot use
+Git, download the repository as a ZIP from GitHub, unzip it, and open a terminal
+in the unzipped folder.
+
 ## Repo map
 
 ```text
@@ -73,10 +96,10 @@ See [BMA documentation](https://docs.aws.amazon.com/bedrock/latest/userguide/bed
     │       └── lab-06-agentcore-gateway/
     └── 02-bma-agentcore-runtime/ # Module 2: agents on an AgentCore Runtime
         ├── README.md             # module overview + lab index
-        ├── 00-prerequisites.md   # provision Runtime, venv, bearer auth, IAM
+        ├── 00-prerequisites.md   # provision Runtime, venv, SigV4 auth, IAM
         ├── setup.py              # create the module's Python virtualenv
         ├── preflight.py          # read-only "verify you're ready" check (identity/region/runtime/role/IAM)
-        ├── requirements.txt      # openai[bedrock], boto3, aws-bedrock-token-generator
+        ├── requirements.txt      # openai[bedrock], boto3
         ├── bma_common.py         # shared client/role/runtime helpers used by every lab
         ├── scripts/
         │   └── create_session_role.py  # create BmaSessionRole-<region> (least privilege)
@@ -94,26 +117,31 @@ See [BMA documentation](https://docs.aws.amazon.com/bedrock/latest/userguide/bed
 | [01 — BMA with `environment=none`](modules/01-bma-environment-none/README.md) | Create a session, interpret results and items, prove durable server-side session state, list and delete sessions, and (stretch) wire in AgentCore Gateway MCP tools — all without an execution environment. | Beginner | ~30–60 min |
 | [02 — BMA with AgentCore Runtime](modules/02-bma-agentcore-runtime/README.md) | Run agents in a real execution environment where the agent executes commands in a managed microVM: run on a Runtime, read `command_execution` items, continue a session as the workspace persists, and clean up. | Intermediate | ~30–60 min |
 
+The modules use the `bedrock` endpoint (`https://bedrock.<region>.amazonaws.com/openai/v1`, SigV4 with an IAM role session). If you used the older `bedrock-mantle` endpoint before, see the endpoint, IAM, session-role and model-ID changes in the module prerequisites.
+
 ## Use it from Codex (optional)
 
 This repo ships a [Codex](https://developers.openai.com/codex/) **skill**,
-`bma-sessions`, that lets you drive the Module 1 labs conversationally instead
-of remembering each script's flags — create, continue, inspect, list, and
-delete BMA sessions, and attach an AgentCore Gateway tool. It lives at
+`bma-sessions`, that lets you drive the Module 1 and Module 2 labs
+conversationally instead of remembering each script's flags — create, continue,
+inspect, list, and delete BMA sessions, attach an AgentCore Gateway tool
+(Module 1), and run a session on an AgentCore Runtime (Module 2). It lives at
 [`.agents/skills/bma-sessions/`](.agents/skills/bma-sessions/README.md), so
 Codex discovers it automatically when launched anywhere in this repo.
 
 Ask naturally (for example, "create a BMA session and ask it the capital of
-France", or "list my BMA sessions and delete the idle ones"), or invoke it
+France", "run a BMA session on my AgentCore Runtime and have it create a file",
+or "list my BMA sessions and delete the idle ones"), or invoke it
 explicitly with `$bma-sessions`. It still relies on the same
-[prerequisites](modules/01-bma-environment-none/00-prerequisites.md) (venv, AWS
-profile, session role), makes real AWS calls, and never deletes sessions on its
+prerequisites as the module you use ([Module 1](modules/01-bma-environment-none/00-prerequisites.md),
+[Module 2](modules/02-bma-agentcore-runtime/00-prerequisites.md): venv, AWS
+profile, session role; Module 2 also needs a Runtime), makes real AWS calls, and never deletes sessions on its
 own. See its [README](.agents/skills/bma-sessions/README.md) for setup and
 example prompts.
 
 ## Official documentation
 
-- [Bedrock Managed Agents, powered by OpenAI — overview](https://docs.aws.amazon.com/bedrock/latest/userguide/bedrock-managed-agents-openai.html)
+- [Amazon Bedrock Managed Agents for OpenAI — overview](https://docs.aws.amazon.com/bedrock/latest/userguide/bedrock-managed-agents-openai.html)
 - [Prerequisites](https://docs.aws.amazon.com/bedrock/latest/userguide/bedrock-managed-agents-openai-prerequisites.html)
 - [Security](https://docs.aws.amazon.com/bedrock/latest/userguide/bedrock-managed-agents-openai-security.html)
 - [Sessions](https://docs.aws.amazon.com/bedrock/latest/userguide/bedrock-managed-agents-openai-sessions.html)

@@ -1,6 +1,6 @@
 # BMA API cheatsheet (environment=none)
 
-Exact call shapes for Amazon Bedrock Managed Agents (BMA, powered by OpenAI),
+Exact call shapes for Amazon Bedrock Managed Agents for OpenAI (BMA),
 preview, via the OpenAI Python SDK's `bedrock` provider. Use these only when
 the Module 1 lab scripts don't cover the task; otherwise run the scripts.
 Reuse `modules/01-bma-environment-none/bma_common.py` for the client and role
@@ -19,13 +19,20 @@ pip install "openai[bedrock]" boto3
 from openai import OpenAI
 from openai.providers import bedrock
 
-# SigV4-signed to the regional bedrock-mantle endpoint; no OpenAI API key.
-client = OpenAI(provider=bedrock(region="us-east-1", endpoint="mantle", profile="my-aws-profile"))
+# SigV4-signed (service "bedrock") to the regional bedrock endpoint; no OpenAI
+# API key. endpoint="runtime" selects the "bedrock" signing service; base_url
+# points it at the BMA host. The caller must be an IAM role session.
+client = OpenAI(provider=bedrock(
+    region="us-east-1",
+    endpoint="runtime",
+    base_url="https://bedrock.us-east-1.amazonaws.com/openai/v1",
+    profile="my-aws-profile",
+))
 ```
 
 - Supported regions: `us-east-1` (default), `us-west-2`, `us-east-2`.
-- Signing service `bedrock-mantle`; endpoint host
-  `https://bedrock-mantle.<region>.api.aws`.
+- Signing service `bedrock`; endpoint
+  `https://bedrock.<region>.amazonaws.com/openai/v1`.
 - `profile` pins which `~/.aws` profile signs requests.
 
 ## Session role
@@ -39,7 +46,7 @@ using the caller's account id from STS `get_caller_identity`.
 
 ```python
 sess = client.beta.agents.sessions.create(
-    agent={"model": "openai.gpt-5.6-luna", "instructions": "You are a concise assistant."},
+    agent={"model": "global.openai.gpt-5.6-luna", "instructions": "You are a concise assistant."},
     environment={"type": "none"},            # no execution environment
     extra_body={"role_arn": role_arn},        # SDK doesn't type role_arn yet; preview API requires it
     input=[{"role": "user", "content": [{"type": "input_text", "text": prompt}]}],
@@ -120,12 +127,14 @@ client.beta.agents.sessions.delete(session_id)   # never auto-deleted; clean up 
 
 ## IAM quick reference
 
-- Caller needs: `bedrock-mantle:CreateAgentSession`, `GetAgentSession`,
-  `ListAgentSessions`, `CreateAgentSessionEvent`, `ListAgentSessionEvents`,
-  `ListAgentSessionItems`, `DeleteAgentSession`, plus `iam:PassRole` on the
-  session role (condition `iam:PassedToService = bedrock-mantle.amazonaws.com`).
-- Session role trust: principal `bedrock-mantle.amazonaws.com`, scoped by
-  `aws:SourceAccount` / `aws:SourceArn`. Inference permission:
-  `bedrock-mantle:CreateInference` (Resource `*`, narrowed by a
-  `bedrock-mantle:Model` condition). For Gateway labs, also
+- Caller needs: `bedrock:CreateOpenAISession`, `ListOpenAISessions` (on the
+  project) and `GetOpenAISession`, `SendOpenAISessionEvents`,
+  `GetOpenAISessionEventsWithResponseStream`, `GetOpenAISessionItems`,
+  `DeleteOpenAISession` (on the session), plus `iam:PassRole` on the session
+  role (`iam:PassedToService = bedrock.amazonaws.com`).
+- Session role: tag `ManagedAgentsExecutionRole=enabled`; trust principal
+  `bedrock.amazonaws.com`, scoped by `aws:SourceAccount` / `aws:SourceArn`.
+  Inference permission: `bedrock:InvokeModel` and
+  `bedrock:InvokeModelWithResponseStream` on the project, the inference
+  profile and the foundation model. For Gateway labs, also
   `bedrock-agentcore:InvokeGateway` on the Gateway ARN.

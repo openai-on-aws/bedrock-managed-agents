@@ -18,9 +18,9 @@ A few things worth knowing — especially on a Runtime:
 - **Deleting a session removes the session and its conversation history.** It
   does **not** delete any customer-owned files or resources the agent touched.
 - **It does not delete the AgentCore Runtime.** The Runtime is a separate
-  resource managed with the AgentCore CLI; remove it with `agentcore remove`
-  when you no longer need it (and remember it may incur AWS charges while it
-  exists).
+  resource managed with the AgentCore CLI; remove it with the two-step
+  sequence in [Clean up](../../00-prerequisites.md#8-clean-up) when you no
+  longer need it (and remember it may incur AWS charges while it exists).
 - **It does not delete `BmaSessionRole-<region>`.** The IAM session role lives
   in your account and is reused by every session; remove it yourself if you
   are done with the module.
@@ -84,9 +84,9 @@ Failed to delete session sess_def456: <error detail>
 ## Cleanup
 
 This lab *is* the session cleanup step. When you are also finished with the
-module, remove the AgentCore Runtime with the AgentCore CLI (`agentcore
-remove`) and delete the `BmaSessionRole-<region>` role if you no longer need
-it.
+module, follow [Clean up](../../00-prerequisites.md#8-clean-up) to remove the
+AgentCore Runtime (`agentcore remove all --yes`, then `agentcore deploy --yes`)
+and to delete the `BmaSessionRole-<region>` role if you no longer need it.
 
 ## Next
 

@@ -29,6 +29,7 @@ import argparse
 import json
 import os
 import sys
+import re
 import urllib.parse
 
 # --- Import the shared module helpers ------------------------------------
@@ -100,11 +101,15 @@ def _as_list(value):
 # takes an already-parsed statement dict; the caller handles Effect precedence
 # (an explicit Deny wins over an Allow).
 # ---------------------------------------------------------------------------
+# Endpoint qualifier the labs invoke (bma_common.agentcore_environment).
+LAB_RUNTIME_QUALIFIER = "DEFAULT"
+
+
 def _stmt_matches_inference(stmt):
-    """True if the statement's Action set includes CreateInference."""
+    """True if the statement's Action set includes InvokeModel."""
     actions = _as_list(stmt.get("Action"))
     return any(
-        a in ("bedrock-mantle:CreateInference", "bedrock-mantle:*", "*")
+        a in ("bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream", "bedrock:Invoke*", "bedrock:*", "*")
         for a in actions
     )
 
@@ -129,22 +134,27 @@ def _stmt_has_invoke_runtime_action(stmt):
 def _stmt_resource_covers_runtime(stmt, runtime_arn):
     """Does this statement's Resource cover ``runtime_arn``?
 
-    A presence check, not full IAM evaluation. We match EXACTLY (not by
-    prefix, which would let runtime/rt-1 falsely match runtime/rt-10):
-      * "*"                         -> covers everything;
-      * the exact Runtime ARN;
-      * a runtime-endpoint ARN under THIS Runtime, i.e.
-        "<runtime_arn>/runtime-endpoint/..." (so StopRuntimeSession's
-        endpoint-scoped resource still counts).
+    A presence check, not full IAM evaluation. Each Resource is matched, as an
+    IAM pattern ("*" and "?" wildcards, case-sensitive, anchored at both ends —
+    never by prefix, which would let runtime/rt-1 falsely match runtime/rt-10),
+    against the two resources the labs actually request:
+      * the Runtime ARN itself;
+      * the endpoint the labs use, "<runtime_arn>/runtime-endpoint/DEFAULT"
+        (bma_common.agentcore_environment sets runtime_qualifier=DEFAULT).
+    A grant on a DIFFERENT endpoint of this Runtime (e.g. .../runtime-endpoint/prod)
+    does NOT cover the labs and returns False.
     Returns None when there is no Runtime ARN to compare against.
     """
     if not runtime_arn:
         return None  # unknown — no ARN to compare
-    endpoint_prefix = runtime_arn + "/runtime-endpoint/"
+    requested = (runtime_arn, f"{runtime_arn}/runtime-endpoint/{LAB_RUNTIME_QUALIFIER}")
     for r in _as_list(stmt.get("Resource")):
         if not isinstance(r, str):
             continue
-        if r == "*" or r == runtime_arn or r.startswith(endpoint_prefix):
+        pattern = re.compile(
+            re.escape(r).replace(r"\*", ".*").replace(r"\?", "."), re.DOTALL
+        )
+        if any(pattern.fullmatch(want) for want in requested):
             return True
     return False
 
@@ -178,12 +188,10 @@ class Check:
 
 
 def check_python_and_sdk():
-    """Confirm Python 3.12+ and that all three SDKs import; show versions.
+    """Confirm Python 3.12+ and that the SDKs import; show versions.
 
     FAILED if Python is too old or a required import is missing — in either
-    case the labs cannot run and setup.py needs to be (re-)run. Module 2 also
-    needs aws-bedrock-token-generator (for the bearer-token auth), so it is
-    checked here alongside openai and boto3.
+    case the labs cannot run and setup.py needs to be (re)run.
     """
     py = "%d.%d.%d" % sys.version_info[:3]
     if sys.version_info[:2] < (3, 12):
@@ -196,23 +204,20 @@ def check_python_and_sdk():
     try:
         import boto3  # noqa: E402 — imported lazily so a missing dep is a clean FAIL
         import openai  # noqa: E402
-        import aws_bedrock_token_generator  # noqa: E402
     except Exception as exc:  # noqa: BLE001 — any import failure is a setup problem
         return Check(
             "Python & SDK",
             FAILED,
             f"Python {py} OK, but importing the SDKs failed: {exc}",
-            "Re-run `python setup.py` to (re)install openai[bedrock], boto3, and "
-            "aws-bedrock-token-generator into the venv.",
+            "Re-run `python setup.py` to (re)install openai[bedrock] and boto3 "
+            "into the venv.",
         )
     openai_ver = getattr(openai, "__version__", "unknown")
     boto3_ver = getattr(boto3, "__version__", "unknown")
-    token_ver = getattr(aws_bedrock_token_generator, "__version__", "unknown")
     return Check(
         "Python & SDK",
         CONFIRMED,
-        f"Python {py}, openai {openai_ver}, boto3 {boto3_ver}, "
-        f"aws-bedrock-token-generator {token_ver}.",
+        f"Python {py}, openai {openai_ver}, boto3 {boto3_ver}.",
     )
 
 
@@ -257,6 +262,21 @@ def check_identity(profile):
         )
     account = ident.get("Account")
     arn = ident.get("Arn")
+    # The bedrock endpoint accepts SigV4 from an IAM role session only. An IAM
+    # user, the account root, or a federated user is refused with 403.
+    if arn and ":assumed-role/" not in arn:
+        return (
+            Check(
+                "AWS identity",
+                FAILED,
+                f"Account {account}, caller {arn} is not an IAM role session. "
+                "The bedrock endpoint refuses IAM users, the account root and "
+                "federated users with 403.",
+                "Use a role: an SSO profile, or `aws sts assume-role` credentials, "
+                "then pass --aws-profile.",
+            ),
+            account,
+        )
     return (
         Check(
             "AWS identity",
@@ -405,9 +425,9 @@ def check_iam_config(role_arn, profile, runtime_arn=None):
 
     Reads and INSPECTS the policy documents, not just their existence:
       * iam:GetRole -> the trust policy must allow
-        bedrock-mantle.amazonaws.com to assume the role;
+        bedrock.amazonaws.com to assume the role;
       * iam:ListRolePolicies + iam:GetRolePolicy -> at least one inline policy
-        (the BmaSession policy) must Allow bedrock-mantle:CreateInference. We
+        (the BmaSession policy) must Allow bedrock:InvokeModel. We
         additionally NOTE whether bedrock-agentcore:InvokeAgentRuntime is
         present AND whether its Resource actually covers THIS Runtime ARN
         (not just that the action exists), since an Allow scoped to a
@@ -417,7 +437,7 @@ def check_iam_config(role_arn, profile, runtime_arn=None):
     policies, or SCPs). It therefore reports:
       * FAILED only when the result is certain from what we can see — the role
         does not exist, the trust policy does not allow BMA to assume it, or an
-        UNCONDITIONAL inline Deny blocks CreateInference;
+        UNCONDITIONAL inline Deny blocks InvokeModel;
       * CONFIRMED only when an inline Allow is present with no overriding Deny
         and no unevaluated condition;
       * UNVERIFIED whenever the effective result depends on something we did
@@ -488,8 +508,8 @@ def check_iam_config(role_arn, profile, runtime_arn=None):
     # The role exists and we can read it. Actually INSPECT the policy
     # documents — not just confirm existence — so a CONFIRMED here means we
     # verified the two things the labs depend on:
-    #   1. the trust policy lets bedrock-mantle.amazonaws.com assume the role,
-    #   2. an inline policy allows bedrock-mantle:CreateInference.
+    #   1. the trust policy lets bedrock.amazonaws.com assume the role,
+    #   2. an inline policy allows bedrock:InvokeModel.
     # We also NOTE whether bedrock-agentcore:InvokeAgentRuntime is present.
     # If a document is missing or wrong, that is a real FAILED. If we cannot
     # READ the documents (AccessDenied) we report UNVERIFIED, never CONFIRMED,
@@ -499,7 +519,7 @@ def check_iam_config(role_arn, profile, runtime_arn=None):
     # 1. Trust policy — from the get_role response we captured above. Normalize
     # the document shape; if we cannot parse it, say UNVERIFIED rather than
     # crash or guess.
-    BMA_PRINCIPAL = "bedrock-mantle.amazonaws.com"
+    BMA_PRINCIPAL = "bedrock.amazonaws.com"
     trust_stmts = _policy_statements(role.get("AssumeRolePolicyDocument"))
     if trust_stmts is None:
         return Check(
@@ -512,7 +532,7 @@ def check_iam_config(role_arn, profile, runtime_arn=None):
         )
 
     def _assume_matches(stmt):
-        # Does this statement concern bedrock-mantle assuming the role via
+        # Does this statement concern bedrock assuming the role via
         # sts:AssumeRole? (Used for both the Allow we need and a Deny we honor.)
         principal = stmt.get("Principal", {})
         services = _as_list(principal.get("Service")) if isinstance(principal, dict) else []
@@ -527,9 +547,9 @@ def check_iam_config(role_arn, profile, runtime_arn=None):
     )
     if not trust_ok:
         reason = (
-            "an explicit Deny blocks bedrock-mantle from assuming it"
+            "an explicit Deny blocks bedrock from assuming it"
             if denied
-            else "it does not Allow bedrock-mantle.amazonaws.com to call "
+            else "it does not Allow bedrock.amazonaws.com to call "
             "sts:AssumeRole"
         )
         return Check(
@@ -541,8 +561,22 @@ def check_iam_config(role_arn, profile, runtime_arn=None):
             "role with `python scripts/create_session_role.py --runtime <arn>`.",
         )
 
+    # 1b. Tag — BMA only assumes roles tagged ManagedAgentsExecutionRole=enabled.
+    # get_role returns the tags, so this needs no extra IAM permission.
+    tags = {t.get("Key"): t.get("Value") for t in role.get("Tags", [])}
+    if tags.get("ManagedAgentsExecutionRole") != "enabled":
+        return Check(
+            "IAM configuration",
+            FAILED,
+            f"Role {role_name!r} is missing the tag ManagedAgentsExecutionRole=enabled, "
+            "so BMA will not assume it.",
+            "Re-run `python scripts/create_session_role.py` (it adds the tag), or run "
+            f"`aws iam tag-role --role-name {role_name} "
+            "--tags Key=ManagedAgentsExecutionRole,Value=enabled`.",
+        )
+
     # 2. Inline inference permission — read each inline policy document and
-    # look for an Allow of bedrock-mantle:CreateInference. We also note whether
+    # look for an Allow of bedrock:InvokeModel. We also note whether
     # bedrock-agentcore:InvokeAgentRuntime is present (Module 2 needs it).
     try:
         names = iam.list_role_policies(RoleName=role_name).get("PolicyNames", [])
@@ -556,7 +590,7 @@ def check_iam_config(role_arn, profile, runtime_arn=None):
             "gap (iam:ListRolePolicies), not necessarily a misconfiguration.",
         )
 
-    # Scan all INLINE policies for statements that touch CreateInference. We do
+    # Scan all INLINE policies for statements that touch InvokeModel. We do
     # NOT do full IAM policy evaluation (condition semantics, NotAction,
     # permission boundaries, attached/managed policies, SCPs) — out of scope for
     # a readiness check. We only claim what we can actually see, and downgrade
@@ -687,7 +721,7 @@ def check_iam_config(role_arn, profile, runtime_arn=None):
             "IAM configuration",
             FAILED,
             f"Role {role_name!r} trusts BMA, but an inline policy "
-            "unconditionally Denies bedrock-mantle:CreateInference — inference "
+            "unconditionally Denies bedrock:InvokeModel — inference "
             "will be denied regardless of any Allow.",
             "Remove or narrow the Deny (see 00-prerequisites.md), or use a role "
             "without it.",
@@ -699,7 +733,7 @@ def check_iam_config(role_arn, profile, runtime_arn=None):
         return Check(
             "IAM configuration",
             UNVERIFIED,
-            f"Role {role_name!r} has a Deny on bedrock-mantle:CreateInference "
+            f"Role {role_name!r} has a Deny on bedrock:InvokeModel "
             "that is gated by a Condition this check does not evaluate — "
             "whether inference is denied depends on that condition.",
             "Inspect the Deny's condition, or test with an actual session.",
@@ -712,10 +746,10 @@ def check_iam_config(role_arn, profile, runtime_arn=None):
             "IAM configuration",
             UNVERIFIED,
             f"Role {role_name!r} trusts BMA and has an Allow for "
-            "bedrock-mantle:CreateInference, but it is gated by a Condition "
+            "bedrock:InvokeModel, but it is gated by a Condition "
             "this check does not evaluate — effective permission is unknown."
             + invoke_note,
-            "Confirm the condition (e.g. bedrock-mantle:Model) matches the "
+            "Confirm the condition matches the "
             "model you will use, or test with an actual session.",
         )
 
@@ -723,8 +757,8 @@ def check_iam_config(role_arn, profile, runtime_arn=None):
         return Check(
             "IAM configuration",
             CONFIRMED,
-            f"Role {role_name!r} trusts bedrock-mantle and allows "
-            "bedrock-mantle:CreateInference (no overriding Deny; no "
+            f"Role {role_name!r} trusts bedrock and allows "
+            "bedrock:InvokeModel (no overriding Deny; no "
             "unevaluated condition on the Allow)." + invoke_note + " This is a "
             "presence check, not full IAM evaluation — only an actual session "
             "call proves every operation is authorized.",
@@ -747,11 +781,11 @@ def check_iam_config(role_arn, profile, runtime_arn=None):
         "IAM configuration",
         UNVERIFIED,
         f"Role {role_name!r} exists and trusts BMA, but none of its INLINE "
-        "policies allow bedrock-mantle:CreateInference. Attached (managed) "
+        "policies allow bedrock:InvokeModel. Attached (managed) "
         "policies were not inspected, so inference permission is unconfirmed — "
         "not necessarily denied." + invoke_note,
         "If you rely on a managed policy, verify it allows "
-        "bedrock-mantle:CreateInference; otherwise add the inline BmaSession "
+        "bedrock:InvokeModel; otherwise add the inline BmaSession "
         "policy with `python scripts/create_session_role.py --runtime <arn> --model <id>`.",
     )
 
