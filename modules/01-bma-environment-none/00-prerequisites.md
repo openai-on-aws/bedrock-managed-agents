@@ -4,7 +4,7 @@ Before running any lab in this module, work through this page once. It covers
 the tooling you need, how to configure AWS credentials, the IAM identities BMA
 involves, and two ways to create the session role.
 
-> **Public preview.** BMA (powered by OpenAI) is in preview. Default models,
+> **Public preview.** BMA (Amazon Bedrock Managed Agents for OpenAI) is in preview. Default models,
 > Region availability, and the exact IAM actions can change. Treat the policies
 > here as a least-privilege **starting point** and confirm the current
 > requirements in the official docs:
@@ -28,6 +28,15 @@ involves, and two ways to create the session role.
 
 ## 1. Install the tools
 
+- **A local copy of this repository.** The labs run from your machine, so clone
+  it first (see [Get the code](../../README.md#get-the-code)):
+
+  ```bash
+  git clone https://github.com/openai-on-aws/bedrock-managed-agents.git
+  cd bedrock-managed-agents
+  ```
+
+  Every `cd modules/...` command below starts from this cloned folder.
 - **Python 3.12 or newer** — check with `python3 --version`.
 - **AWS CLI v2** — check with `aws --version`. Used to configure credentials and
   (optionally) to create the session role.
@@ -131,22 +140,32 @@ add it to your shell startup file). For a one-off, pass `--aws-profile
 profile shows up as a `401 AuthenticationError` when you run a lab.
 
 **Region and model.** This module defaults to Region `us-east-1` (choices:
-`us-east-1`, `us-west-2`, `us-east-2`) and model `openai.gpt-5.6-luna`. Model and
-Region availability are account-dependent. Use `--region` / `--model` to match
-what your account exposes.
+`us-east-1`, `us-west-2`, `us-east-2`) and model `global.openai.gpt-5.6-luna`.
+On the bedrock endpoint a model is named by its **inference profile**, not its
+foundation model ID: `us.openai.<model>` (US Regions only) or
+`global.openai.<model>` (any commercial Region). A plain `openai.<model>` is
+refused with a 400 when you create the session. Model and Region availability
+are account-dependent. Use `--region` / `--model` to match what your account
+exposes.
+
+**Your identity must be an IAM role session.** The bedrock endpoint accepts
+SigV4 requests from an IAM role session only (for example an IAM Identity
+Center / SSO profile, or `aws sts assume-role` credentials). An IAM user, the
+account root, or a federated user is refused with 403.
 
 > **Keep `--model` in sync with the session role.** The role's inference policy
-> only permits the model it was created with (default `openai.gpt-5.6-luna`). If
+> only permits the model it was created with (default `global.openai.gpt-5.6-luna`). If
 > you pass a different `--model`, re-create the role for that model
 > (`python scripts/create_session_role.py --model <id>`) or add it to the
-> policy's `bedrock-mantle:Model` condition — otherwise inference is denied.
+> policy's `Resource` list (the inference profile and its foundation model) —
+> otherwise inference is denied.
 
 ## 3. The three IAM identities
 
 > **These IAM policies are learning-sandbox examples, not production
 > configurations.** Everything below (the trust policy, the inference policy,
 > and the printed caller policies) is scoped for a tutorial and uses broad
-> patterns — e.g. the BMA-client policy's `Resource "*"`, and reusing an
+> patterns — e.g. Region wildcards in the ARNs, and reusing an
 > existing role leaves its current trust and permissions in place. Before using
 > any of this beyond a sandbox: review and narrow each policy, prefer an
 > isolated role/account, confirm an existing role's trust and attached
@@ -169,8 +188,9 @@ IAM setup below is about:
    submit events, list items). It needs the BMA-client session actions **and**
    permission to `iam:PassRole` the session role to BMA. These permissions are
    **persistent** — your calling identity keeps them to run the labs.
-3. **Session role** — the role BMA *assumes* (via `bedrock-mantle.amazonaws.com`)
-   to do customer-authorized work, chiefly model inference. You never call AWS
+3. **Session role** — the role BMA *assumes* (via `bedrock.amazonaws.com`)
+   to do customer-authorized work, chiefly model inference. It must carry the
+   tag `ManagedAgentsExecutionRole=enabled`; BMA assumes only roles with it. You never call AWS
    *as* this role directly; BMA assumes it on your behalf. Default name:
    `BedrockManagedAgentsPreviewInferenceServiceRole`.
 
@@ -223,7 +243,11 @@ script prints a ready-to-paste `export BMA_INFERENCE_ROLE_ARN=...` line at the
 end; run it in each terminal (or pass `--role-arn <arn>` per command) so every
 lab and the preflight target your role rather than the default-named one.
 
-The script creates the role plus its inline inference policy. It also **prints**
+The script creates the role (with its tag) plus its inline inference policy. If
+the role already exists (for example one created earlier for the old bedrock-mantle endpoint), the
+script REFUSES and changes nothing: use a new `--role-name`, or verify you own
+the role and what it can do, then add `--update-existing-role` (it replaces the
+trust policy and keeps the role's other permissions). It also **prints**
 — without creating — two policies for your own calling identity: an
 `iam:PassRole` policy (so you may pass the session role to BMA) and a BMA-client
 policy (the session API actions). Whether you need to attach them depends on
@@ -244,7 +268,7 @@ identity. Whether that matters depends on what your identity already allows:
 
 Not sure which you are? The simplest test is to try: run `python preflight.py` and
 then Lab 01. If a session call fails with an access-denied / not-authorized
-error (typically on `CreateAgentSession` or `iam:PassRole`), come back and
+error (typically on `CreateOpenAISession` or `iam:PassRole`), come back and
 attach the policies below. (The preflight confirms identity and role, but it
 cannot by itself prove every session operation is authorized — only an actual
 session call does.)
@@ -288,7 +312,7 @@ policies do not reference the role name; only the `iam:PassRole` resource ARN
 below does, so keep that in sync with the name you actually create.
 
 **Trust policy** on the session role (lets BMA assume it, scoped to your
-account):
+account's BMA sessions):
 
 ```json
 {
@@ -296,19 +320,27 @@ account):
   "Statement": [
     {
       "Effect": "Allow",
-      "Principal": { "Service": "bedrock-mantle.amazonaws.com" },
+      "Principal": { "Service": "bedrock.amazonaws.com" },
       "Action": "sts:AssumeRole",
       "Condition": {
         "StringEquals": { "aws:SourceAccount": "123456789012" },
-        "ArnLike": { "aws:SourceArn": "arn:aws:bedrock-mantle:*:123456789012:*" }
+        "ArnLike": { "aws:SourceArn": "arn:aws:bedrock:*:123456789012:project/*/openai-session/*" }
       }
     }
   ]
 }
 ```
 
+**Tag** the session role. BMA assumes only roles with this tag:
+
+```bash
+aws iam tag-role --role-name <role-name> --tags Key=ManagedAgentsExecutionRole,Value=enabled
+```
+
 **Inline inference policy** on the session role (allows inference for one
-model):
+model). Each model call names the BMA project, so the grant covers the project,
+the inference profile, and the foundation model behind it. The last ARN has no
+Region: it is what a `global.` profile invokes.
 
 ```json
 {
@@ -316,11 +348,13 @@ model):
   "Statement": [
     {
       "Effect": "Allow",
-      "Action": "bedrock-mantle:CreateInference",
-      "Resource": "*",
-      "Condition": {
-        "StringEquals": { "bedrock-mantle:Model": "openai.gpt-5.6-luna" }
-      }
+      "Action": ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"],
+      "Resource": [
+        "arn:aws:bedrock:*:123456789012:project/default",
+        "arn:aws:bedrock:*:123456789012:inference-profile/global.openai.gpt-5.6-luna",
+        "arn:aws:bedrock:*::foundation-model/openai.gpt-5.6-luna",
+        "arn:aws:bedrock:::foundation-model/openai.gpt-5.6-luna"
+      ]
     }
   ]
 }
@@ -338,14 +372,21 @@ the role to BMA:
       "Action": "iam:PassRole",
       "Resource": "arn:aws:iam::123456789012:role/BMA_ROLE_NAME",
       "Condition": {
-        "StringEquals": { "iam:PassedToService": "bedrock-mantle.amazonaws.com" }
+        "StringEquals": { "iam:PassedToService": "bedrock.amazonaws.com" },
+        "ArnLike": {
+          "iam:AssociatedResourceArn": [
+            "arn:aws:bedrock:*:123456789012:project/default/openai-session/*",
+            "arn:aws:bedrock:*:123456789012:project/default/openai-agent/*"
+          ]
+        }
       }
     }
   ]
 }
 ```
 
-…and a BMA-client policy granting the session actions:
+…and a BMA-client policy granting the session actions. Creating and listing
+sessions are authorized on the project; every other action on the session:
 
 ```json
 {
@@ -354,19 +395,46 @@ the role to BMA:
     {
       "Effect": "Allow",
       "Action": [
-        "bedrock-mantle:CreateAgentSession",
-        "bedrock-mantle:GetAgentSession",
-        "bedrock-mantle:ListAgentSessions",
-        "bedrock-mantle:CreateAgentSessionEvent",
-        "bedrock-mantle:ListAgentSessionEvents",
-        "bedrock-mantle:ListAgentSessionItems",
-        "bedrock-mantle:DeleteAgentSession"
+        "bedrock:CreateOpenAISession",
+        "bedrock:ListOpenAISessions"
       ],
-      "Resource": "*"
+      "Resource": "arn:aws:bedrock:*:123456789012:project/default"
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "bedrock:GetOpenAISession",
+        "bedrock:SendOpenAISessionEvents",
+        "bedrock:GetOpenAISessionEventsWithResponseStream",
+        "bedrock:GetOpenAISessionItems",
+        "bedrock:DeleteOpenAISession"
+      ],
+      "Resource": "arn:aws:bedrock:*:123456789012:project/default/openai-session/*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "bedrock:CreateOpenAIAgent",
+        "bedrock:GetOpenAIAgent",
+        "bedrock:DeleteOpenAIAgent",
+        "bedrock:CreateOpenAISession"
+      ],
+      "Resource": "arn:aws:bedrock:*:123456789012:project/default/openai-agent/*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "bedrock:CreateOpenAIAgent",
+      "Resource": "arn:aws:bedrock:*:123456789012:inference-profile/*"
     }
   ]
 }
 ```
+
+The `openai-agent` statements are for the saved agent in
+[Lab 01](labs/lab-01-create-session/README.md): they let you create, read, and
+delete agents and start sessions from them. The `iam:PassRole` condition lists
+the agent's ARN as well as a session's, because an agent that names a
+`role_arn` is created with that role.
 
 > **Reusing an existing session role?** If you point the labs at a role that
 > already exists (whether created earlier or by someone else), its
@@ -381,15 +449,13 @@ the role to BMA:
 These policies are a **starting point** for a learning sandbox, not a finished
 production configuration. Before using them beyond a sandbox:
 
-- Keep the inference policy's `Resource "*"` as-is.
-  `bedrock-mantle:CreateInference` does not take a model-specific resource ARN,
-  so you cannot narrow it that way. The model restriction comes from the
-  `bedrock-mantle:Model` condition below, not from scoping `Resource`.
-- Confirm the `bedrock-mantle:Model` condition pins exactly the model(s) you
-  intend to allow — this condition, not `Resource`, is what limits which model
-  may be invoked.
-- Narrow the BMA-client policy's `Resource "*"` where your account supports
-  resource-level scoping.
+- Confirm the inference policy's `Resource` list names exactly the model(s) you
+  intend to allow (the inference profile and its foundation model) — that list
+  is what limits which model may be invoked.
+- Narrow the Region wildcard (`*`) in the BMA-client and inference policies to
+  the Regions you use.
+- Put the `ManagedAgentsExecutionRole=enabled` tag only on roles you want BMA
+  to be able to assume.
 - Keep the trust policy scoped to your account (`aws:SourceAccount` /
   `aws:SourceArn`); do not broaden the principal.
 - **Verify** the effective permissions (for example with the IAM policy

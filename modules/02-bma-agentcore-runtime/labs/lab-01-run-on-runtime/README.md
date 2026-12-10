@@ -34,7 +34,7 @@ parts of type `input_text`. The default prompt is a neutral shell task: create
 
 ## What you'll run
 
-`run_on_runtime.py` builds the bearer-token client, resolves the session role
+`run_on_runtime.py` builds the SigV4-signed client, resolves the session role
 ARN, calls `sessions.create(...)` with the AgentCore environment, and then
 **drains the turn** — opens the event stream and reads lifecycle events until
 the turn completes:
@@ -71,7 +71,7 @@ Region comes from the Runtime ARN, so you do not pass `--region`):
 ```bash
 python labs/lab-01-run-on-runtime/run_on_runtime.py \
     --runtime arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/my-runtime-id \
-    --model openai.gpt-5.6-luna \
+    --model global.openai.gpt-5.6-luna \
     --instructions "You are a terse assistant." \
     --aws-profile <your-aws-profile> \
     "Create data.txt with three numbers, then sum them with a shell command."
@@ -91,7 +91,7 @@ to stderr. You will see something like:
 
 ```text
 Agent config: {
-  "model": "openai.gpt-5.6-luna",
+  "model": "global.openai.gpt-5.6-luna",
   "instructions": "You are a concise assistant. Answer the user's questions directly and accurately."
 }
 Created session: sess_abc123
@@ -132,7 +132,7 @@ python labs/lab-04-delete-session/delete_session.py sess_abc123
 ```
 
 Deleting the session does **not** remove the Runtime itself (use the AgentCore
-CLI's `agentcore remove` for that).
+CLI: see [Clean up](../../00-prerequisites.md#8-clean-up)).
 
 ## Next
 

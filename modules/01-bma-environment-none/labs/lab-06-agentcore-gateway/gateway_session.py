@@ -26,7 +26,7 @@ The Gateway is referenced by its ARN via ``connector_id`` — NOT by a URL
 with a ``transport`` block (that http-transport shape fails BMA's schema
 validation with a generic oneOf error). BMA resolves the connector and
 calls the Gateway with IAM from the service side using the session's
-``role_arn``, so no URL, bearer token, or vault credential is needed — the
+``role_arn``, so no URL or vault credential is needed — the
 session role just needs ``bedrock-agentcore:InvokeGateway`` on the Gateway.
 
 The Gateway itself is NOT created here. You must already have one that
@@ -189,7 +189,7 @@ def parse_args(argv=None) -> argparse.Namespace:
 def main(argv=None) -> int:
     args = parse_args(argv)
 
-    # make_client wires the OpenAI SDK to the regional bedrock-mantle
+    # make_client wires the OpenAI SDK to the regional bedrock
     # endpoint and signs with your AWS credentials — no OpenAI API key.
     client = bma_common.make_client(args.region, args.aws_profile)
 

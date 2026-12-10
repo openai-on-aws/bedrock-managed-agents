@@ -1,12 +1,12 @@
 ---
 name: bma-sessions
 description: >-
-  Work with Amazon Bedrock Managed Agents (BMA, powered by OpenAI) sessions
+  Work with Amazon Bedrock Managed Agents for OpenAI (BMA) sessions
   in this repo: create a session, submit prompts/turns, interpret a session's
   items/results, list sessions, delete sessions, attach an AgentCore Gateway
   MCP tool (Module 1, environment=none), and run/continue a session on an
   AgentCore Runtime where the agent executes commands in a microVM (Module 2).
-  Trigger when the user mentions BMA, Bedrock Managed Agents, bedrock-mantle, a
+  Trigger when the user mentions BMA, Bedrock Managed Agents, a
   BMA session (sess_...), an AgentCore Runtime, or asks to
   run/continue/inspect/clean up an OpenAI-on-Bedrock agent session. Not for
   self-hosted execution environments.
@@ -15,7 +15,7 @@ description: >-
 # BMA sessions
 
 This skill drives the lab scripts in this repository to work with Amazon
-Bedrock Managed Agents (BMA, powered by OpenAI) sessions. BMA is a public
+Bedrock Managed Agents for OpenAI (BMA) sessions. BMA is a public
 preview; APIs and default models can change.
 
 The repo has two modules, and this skill covers both:
@@ -25,8 +25,8 @@ The repo has two modules, and this skill covers both:
   role `BedrockManagedAgentsPreviewInferenceServiceRole`.
 - **Module 2 — AgentCore Runtime** (`modules/02-bma-agentcore-runtime/`): the
   session runs on a managed microVM, so the agent **executes commands**
-  (results show up as `command_execution` items). Bearer-token auth and a
-  region-scoped `BmaSessionRole-<region>` with Runtime invoke permissions.
+  (results show up as `command_execution` items). SigV4 auth (same as Module 1)
+  and a region-scoped `BmaSessionRole-<region>` with Runtime invoke permissions.
 
 **Pick the module from the user's intent (see [Choosing a module](#choosing-a-module)).**
 The two modules have **separate venvs, separate auth, and separate session
@@ -46,7 +46,7 @@ and reuse that module's `bma_common.py`.
   session" with no mention of a Runtime.
 - **"run on a Runtime", "execute commands", "microVM", a Runtime ARN
   (`arn:aws:bedrock-agentcore:...:runtime/...`), `command_execution` items,
-  bearer token, `BmaSessionRole`** → **Module 2**.
+  `BmaSessionRole`** → **Module 2**.
 - If it is genuinely ambiguous, ask which execution environment they want
   (environment=none vs AgentCore Runtime) before running anything — the venv,
   auth, and role differ.
@@ -65,7 +65,9 @@ and reuse that module's `bma_common.py`.
 - Deleting a BMA session removes its server-side history but does NOT delete
   customer-owned resources — e.g. a Module 1 AgentCore Gateway or its Lambda,
   or a Module 2 AgentCore Runtime (which keeps incurring charges until the user
-  runs `agentcore remove`).
+  deletes it: `agentcore remove all --yes`, then `agentcore deploy --yes`, from
+  the Runtime project directory; see §8 "Clean up" in the Module 2
+  prerequisites).
 
 ## Module 1 prerequisites (verify before running anything)
 
@@ -87,7 +89,7 @@ and reuse that module's `bma_common.py`.
    `modules/01-bma-environment-none/00-prerequisites.md` and
    `scripts/create_session_role.py`.
 4. **Region & model.** Supported regions: us-east-1 (default), us-west-2,
-   us-east-2. Default model `openai.gpt-5.6-luna`; availability is
+   us-east-2. Default model `global.openai.gpt-5.6-luna` (an inference profile ID; a plain `openai.<model>` ID is refused with a 400); availability is
    region/account dependent. Pass `--region` / `--model` to override.
 
 Always invoke scripts with the venv's Python, e.g.
@@ -98,14 +100,18 @@ venv (or `.venv/bin/python labs/...` without activating).
 
 All paths are relative to `modules/01-bma-environment-none`.
 
-### Create a session and submit the first prompt
-Use `labs/lab-01-create-session/create_session.py`.
+### Create an agent and a session, and submit the first prompt
+Use `labs/lab-01-create-session/create_session.py`. It creates a saved agent
+(`POST /agents`), then a session from its `agent_id`.
 ```
 python labs/lab-01-create-session/create_session.py "What is the capital of France?"
 ```
-Optional: `--model`, `--region`, `--instructions`, `--aws-profile`,
-`--role-arn`. It prints `Created session: sess_...` to stdout — capture that
-id and report it to the user; later operations reuse it.
+Optional: `--name`, `--model`, `--region`, `--instructions`, `--aws-profile`,
+`--role-arn`. Use `--agent-id <id>` to start another session from an existing
+agent, and `--delete-agent <id>` to delete an agent (confirm first; it is
+final). It prints `Created agent: agent_...` and `Created session: sess_...` to
+stdout — capture both ids and report them to the user; later operations reuse
+the session id, and the agent persists until deleted.
 
 ### Interpret a session's results (list its items)
 Use `labs/lab-02-interpret-results/interpret_results.py`.
@@ -161,7 +167,10 @@ role. Verify these before running anything in it. Full detail is in
 `modules/02-bma-agentcore-runtime/00-prerequisites.md`.
 
 1. **A Runtime already exists.** AWS provisions the AgentCore Runtime with the
-   AgentCore CLI (`agentcore create/deploy`, ~15 min, incurs charges) — this
+   AgentCore CLI 1.0.2 (`agentcore create --template environment-python-bma`,
+   `cd` into the project, `agentcore deploy`; ~15 min, incurs charges, and
+   `agentcore deploy` turns on account-wide CloudWatch Transaction Search, so
+   warn the user) — this
    repo does **not** script that. You need its **Runtime ARN**
    (`arn:aws:bedrock-agentcore:<region>:<account>:runtime/<id>`). If the user
    does not have one, point them at §2 of the prerequisites; do not try to
@@ -171,16 +180,18 @@ role. Verify these before running anything in it. Full detail is in
    `export BMA_RUNTIME_ARN=<arn>` (or pass `--runtime <arn>` per command). The
    ARN also fixes the Region, so do **not** pass `--region` for Module 2.
 3. **Module 2's own venv.** Run scripts from `modules/02-bma-agentcore-runtime`.
-   It has a separate venv with one extra dependency
-   (`aws-bedrock-token-generator`, for bearer-token auth) — Module 1's venv
-   will **not** work. Create it with
+   It has its own separate venv — Module 1's venv will **not** work. Create it
+   with
    `cd modules/02-bma-agentcore-runtime && python3 setup.py` (use `python` on
    Windows), then `source .venv/bin/activate`. If Module 1's venv is active,
    `deactivate` first.
 4. **AWS profile.** As in Module 1, calls are made with AWS credentials (no
-   OpenAI API key) — here they also mint the bearer token. Set
+   OpenAI API key) — here too, signed with SigV4 as an IAM **role** session (IAM users are refused by the bedrock endpoint). Set
    `export AWS_PROFILE=<profile>` (or pass `--aws-profile`) and confirm with
-   `aws sts get-caller-identity --profile <profile>`.
+   `aws sts get-caller-identity --profile <profile>`. Select the profile
+   **before** any AWS operation (including `create_session_role.py`), and make
+   sure `BMA_INFERENCE_ROLE_ARN` is not left over from Module 1 (it overrides
+   Module 2's role): have the user `unset` it.
 5. **Session role `BmaSessionRole-<region>`.** Distinct from Module 1's role;
    its inline policy additionally allows the Runtime invoke actions. Create it
    with `python scripts/create_session_role.py` (resolves name/Region/invoke
@@ -244,8 +255,11 @@ Use `labs/lab-04-delete-session/delete_session.py`.
 python labs/lab-04-delete-session/delete_session.py sess_abc123 sess_def456
 ```
 Deleting a session removes its server-side history; it does **not** remove the
-Runtime itself (the user removes that with `agentcore remove` when done with
-the module, since it incurs charges while it exists).
+Runtime itself (the user removes that, from the Runtime project directory, with
+`agentcore remove all --yes` and then `agentcore deploy --yes`, since it incurs
+charges while it exists). Confirm before running either command: they delete
+resources permanently. The full list of what is and is not deleted is in §8
+"Clean up" of the Module 2 prerequisites.
 
 ## Workflow guidance
 
@@ -261,8 +275,10 @@ the module, since it incurs charges while it exists).
   persists until deleted.
 - When a run errors, read the actual message:
   - `401`/expired/invalid token = AWS credentials (stale/wrong profile) in
-    **both** modules — Module 2 mints a bearer token from the same AWS chain,
-    so the fix is identical (refresh/select the profile).
+    **both** modules — both sign with SigV4 from the same AWS chain, so the fix
+    is identical (refresh/select the profile). A `403` from the endpoint with
+    an IAM user, root, or federated identity means the caller must be an IAM
+    role session.
   - A generic `-32603: tools/list failed at the AgentCore gateway` on an
     `mcp_call` item (Module 1 Lab 06) = Gateway IAM or MCP protocol-version
     issue (see that lab).

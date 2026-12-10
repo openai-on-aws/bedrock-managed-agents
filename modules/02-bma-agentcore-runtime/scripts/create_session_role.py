@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """create_session_role.py — create the IAM session role that BMA (Bedrock
-Managed Agents, powered by OpenAI) assumes for Module 2 (AgentCore Runtime).
+Managed Agents for OpenAI) assumes for Module 2 (AgentCore Runtime).
 
-BMA assumes this role (its trust policy trusts bedrock-mantle.amazonaws.com)
-to work on your behalf. The role carries an inline policy named BmaSession
-that allows (1) bedrock-mantle:CreateInference for a specific model and (2) the
-AgentCore Runtime invoke actions (bedrock-agentcore:InvokeAgentRuntime /
-StopRuntimeSession) scoped to the Runtime you name with --runtime. This script
-creates that role and its inline policy.
+BMA assumes this role (its trust policy trusts bedrock.amazonaws.com) to work
+on your behalf. The role is tagged ManagedAgentsExecutionRole=enabled (BMA only
+assumes roles with this tag) and carries an inline policy named BmaSession that
+allows (1) bedrock:InvokeModel and bedrock:InvokeModelWithResponseStream for a
+specific model and (2) the AgentCore Runtime invoke actions
+(bedrock-agentcore:InvokeAgentRuntime / StopRuntimeSession) scoped to the
+Runtime you name with --runtime. This script creates that role, its tag and its
+inline policy.
 
 The role name is region-scoped — BmaSessionRole-<region> — because a session
 runs on one AgentCore Runtime, which lives in one Region. The Region (and the
@@ -16,9 +18,8 @@ account id, for cross-checking) are derived from the --runtime ARN.
 It also PRINTS (but does NOT create or attach) two policies you need on your
 own calling identity — the identity that invokes the BMA session APIs:
   * an iam:PassRole policy so you may pass this role to BMA, and
-  * a BMA-client policy granting the session actions plus
-    bedrock-mantle:CallWithBearerToken (Module 2 authenticates with a bearer
-    token).
+  * a BMA-client policy granting the session actions (creates and lists on
+    the project, everything else on the session).
 Review those and attach them to your user/role yourself.
 
 This replaces the old Bash role-creation helper and runs natively on macOS,
@@ -31,19 +32,18 @@ LEAST PRIVILEGE — READ THIS
 The policies below are a STARTING POINT scoped for a learning sandbox, not a
 finished production configuration. Before using this beyond a sandbox you
 MUST review and narrow them, in particular:
-  * the inference statement KEEPS Resource "*" on purpose — do NOT try to
-    scope it to a model-specific ARN. bedrock-mantle:CreateInference does not
-    take a model-specific resource ARN; the bedrock-mantle:Model condition
-    below is what restricts which model may be invoked, so narrow the model
-    THERE, not via Resource;
+  * the inference statement is scoped by Resource to ONE model (its inference
+    profile and the underlying foundation model) plus the BMA project —
+    confirm it is the model you intend to allow, and add others deliberately;
   * the bedrock-agentcore statement is already scoped to the one Runtime (and
     its endpoints) you passed via --runtime — for production, pin it further
     to a specific runtime-endpoint qualifier instead of the "/*" wildcard, and
     grant only the actions you actually use;
-  * the model condition (bedrock-mantle:Model) pins ONE model — confirm it is
-    the model you intend to allow, and add others deliberately;
-  * the trust policy is scoped to your account via aws:SourceAccount and
-    aws:SourceArn — keep it scoped; do not broaden the principal.
+  * the trust policy is scoped to your account's BMA sessions via
+    aws:SourceAccount and aws:SourceArn — keep it scoped; do not broaden the
+    principal;
+  * keep the ManagedAgentsExecutionRole=enabled tag ONLY on roles you want BMA
+    to be able to assume.
 Always VERIFY the effective permissions (e.g. with the IAM policy simulator)
 before deploying. See the security and prerequisites docs:
   https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-get-started-bma.html
@@ -64,7 +64,7 @@ Options / environment overrides:
   --role-name NAME   role to create (default: $ROLE_NAME or
                      BmaSessionRole-<region> derived from --runtime)
   --model MODEL      model allowed by the inference policy (default: $MODEL or
-                     openai.gpt-5.6-luna)
+                     global.openai.gpt-5.6-luna)
   --aws-profile P    AWS profile used for AWS calls (default: $AWS_PROFILE)
   --yes              skip the confirmation prompt
   --dry-run          print the policy JSONs and exit 0 without any AWS calls
@@ -81,7 +81,14 @@ import boto3
 # BmaSessionRole-<region>. Overridable via --role-name or ROLE_NAME.
 DEFAULT_ROLE_PREFIX = "BmaSessionRole"
 # Default model the inference policy allows. Overridable via --model or MODEL.
-DEFAULT_MODEL = "openai.gpt-5.6-luna"
+# On the bedrock endpoint a model is named by its inference profile ID
+# (geography prefix + model id), e.g. us.openai.gpt-5.4 or global.openai.gpt-5.4.
+DEFAULT_MODEL = "global.openai.gpt-5.6-luna"
+# BMA project the session role may invoke models for. BMA uses the "default"
+# project unless a request names another one (openai-project header).
+PROJECT = "default"
+# Tag BMA requires on every session role it assumes.
+ROLE_TAG = {"Key": "ManagedAgentsExecutionRole", "Value": "enabled"}
 # Name of the inline policy we put on the role. Fixed (not derived from the
 # role name) so every Module 2 role carries a consistently named BmaSession
 # policy that the labs/preflight look for.
@@ -150,49 +157,71 @@ def _runtime_endpoint_arn(runtime_arn: str) -> str:
 def trust_policy(account: str, region: str) -> dict:
     """Trust policy attached to the session role.
 
-    Lets bedrock-mantle.amazonaws.com assume the role, scoped to THIS account
-    via aws:SourceAccount and aws:SourceArn so no other account can trigger it.
-    (``region`` is accepted for signature symmetry with the rest of the
-    builders; the SourceArn stays wildcarded on Region so one role works across
-    the account's bedrock-mantle usage.)
+    Lets bedrock.amazonaws.com assume the role, scoped to BMA sessions in THIS
+    account via aws:SourceAccount and aws:SourceArn so no other account (and
+    nothing but a BMA session) can trigger it. (``region`` is accepted for
+    signature symmetry with the rest of the builders; the SourceArn stays
+    wildcarded on Region.)
     """
     return {
         "Version": "2012-10-17",
         "Statement": [
             {
                 "Effect": "Allow",
-                "Principal": {"Service": "bedrock-mantle.amazonaws.com"},
+                "Principal": {"Service": "bedrock.amazonaws.com"},
                 "Action": "sts:AssumeRole",
                 "Condition": {
                     "StringEquals": {"aws:SourceAccount": account},
-                    "ArnLike": {"aws:SourceArn": f"arn:aws:bedrock-mantle:*:{account}:*"},
+                    "ArnLike": {
+                        "aws:SourceArn": f"arn:aws:bedrock:*:{account}:project/*/openai-session/*"
+                    },
                 },
             }
         ],
     }
 
 
-def session_policy(model: str, runtime_arn: str) -> dict:
+def foundation_model_id(model: str) -> str:
+    """Strip the geography prefix from an inference profile ID.
+
+    us.openai.gpt-5.4 -> openai.gpt-5.4. An ID with no prefix is returned
+    unchanged (the policy then names whatever you passed).
+    """
+    for prefix in ("us.", "global.", "eu.", "apac."):
+        if model.startswith(prefix):
+            return model[len(prefix):]
+    return model
+
+
+def session_policy(model: str, runtime_arn: str, account: str) -> dict:
     """Inline BmaSession policy attached to the session role.
 
     Two statements:
-      1. bedrock-mantle:CreateInference — keeps Resource "*" on purpose:
-         CreateInference takes no model-specific ARN. The bedrock-mantle:Model
-         condition is what pins the model, so narrow the model there — not via
-         Resource.
+      1. bedrock:InvokeModel / InvokeModelWithResponseStream — each model call
+         names the BMA project, so the grant covers the project, the inference
+         profile, and the foundation model behind it. The last ARN has no
+         Region: it is what a global. profile invokes.
       2. bedrock-agentcore:InvokeAgentRuntime / StopRuntimeSession — scoped to
          the specific Runtime ARN AND its endpoint ARN
          (runtime/<id>/runtime-endpoint/*), because StopRuntimeSession with a
          qualifier authorizes against the endpoint ARN.
     """
+    foundation = foundation_model_id(model)
     return {
         "Version": "2012-10-17",
         "Statement": [
             {
                 "Effect": "Allow",
-                "Action": "bedrock-mantle:CreateInference",
-                "Resource": "*",
-                "Condition": {"StringEquals": {"bedrock-mantle:Model": model}},
+                "Action": [
+                    "bedrock:InvokeModel",
+                    "bedrock:InvokeModelWithResponseStream",
+                ],
+                "Resource": [
+                    f"arn:aws:bedrock:*:{account}:project/{PROJECT}",
+                    f"arn:aws:bedrock:*:{account}:inference-profile/{model}",
+                    f"arn:aws:bedrock:*::foundation-model/{foundation}",
+                    f"arn:aws:bedrock:::foundation-model/{foundation}",
+                ],
             },
             {
                 "Effect": "Allow",
@@ -213,7 +242,8 @@ def passrole_policy(account: str, role_name: str) -> dict:
     """iam:PassRole policy for your OWN identity (printed, not attached).
 
     Lets your calling identity pass this specific session role to BMA, scoped
-    via iam:PassedToService so it can only be passed to bedrock-mantle.
+    via iam:PassedToService so it can only be passed to BMA, and only for a BMA
+    session in your account.
     """
     return {
         "Version": "2012-10-17",
@@ -223,38 +253,47 @@ def passrole_policy(account: str, role_name: str) -> dict:
                 "Action": "iam:PassRole",
                 "Resource": f"arn:aws:iam::{account}:role/{role_name}",
                 "Condition": {
-                    "StringEquals": {"iam:PassedToService": "bedrock-mantle.amazonaws.com"}
+                    "StringEquals": {"iam:PassedToService": "bedrock.amazonaws.com"},
+                    "ArnLike": {
+                        "iam:AssociatedResourceArn": f"arn:aws:bedrock:*:{account}:project/{PROJECT}/openai-session/*"
+                    },
                 },
             }
         ],
     }
 
 
-def bma_client_policy() -> dict:
+def bma_client_policy(account: str) -> dict:
     """BMA-client policy for your OWN identity (printed, not attached).
 
-    Grants the session actions your identity needs to drive BMA sessions, plus
-    bedrock-mantle:CallWithBearerToken — Module 2 authenticates with a bearer
-    token (see bma_common.make_client), so the caller must be allowed to make
-    that bearer-token call.
+    Grants the session actions your identity needs to drive BMA sessions.
+    Creating and listing are authorized on the project; everything else on the
+    session. Your identity must be an IAM ROLE session (SigV4): the bedrock
+    endpoint refuses IAM users and the account root.
     """
+    project = f"arn:aws:bedrock:*:{account}:project/{PROJECT}"
     return {
         "Version": "2012-10-17",
         "Statement": [
             {
                 "Effect": "Allow",
                 "Action": [
-                    "bedrock-mantle:CallWithBearerToken",
-                    "bedrock-mantle:CreateAgentSession",
-                    "bedrock-mantle:GetAgentSession",
-                    "bedrock-mantle:ListAgentSessions",
-                    "bedrock-mantle:CreateAgentSessionEvent",
-                    "bedrock-mantle:ListAgentSessionEvents",
-                    "bedrock-mantle:ListAgentSessionItems",
-                    "bedrock-mantle:DeleteAgentSession",
+                    "bedrock:CreateOpenAISession",
+                    "bedrock:ListOpenAISessions",
                 ],
-                "Resource": "*",
-            }
+                "Resource": project,
+            },
+            {
+                "Effect": "Allow",
+                "Action": [
+                    "bedrock:GetOpenAISession",
+                    "bedrock:SendOpenAISessionEvents",
+                    "bedrock:GetOpenAISessionEventsWithResponseStream",
+                    "bedrock:GetOpenAISessionItems",
+                    "bedrock:DeleteOpenAISession",
+                ],
+                "Resource": f"{project}/openai-session/*",
+            },
         ],
     }
 
@@ -280,15 +319,14 @@ def print_caller_policies(account: str, role_name: str) -> None:
     print(_dumps(passrole_policy(account, role_name)), file=sys.stderr)
     print(
         "\n"
-        "2) BMA-client policy — the session actions your identity needs,\n"
-        "   including bedrock-mantle:CallWithBearerToken for Module 2's bearer-token auth:",
+        "2) BMA-client policy — the session actions your identity needs:",
         file=sys.stderr,
     )
-    print(_dumps(bma_client_policy()), file=sys.stderr)
+    print(_dumps(bma_client_policy(account)), file=sys.stderr)
     print(
         "\n"
         'Reminder: these are a least-privilege STARTING POINT. Review, narrow (the\n'
-        'BMA-client Resource "*" in particular), and VERIFY before production.\n'
+        'BMA-client Region wildcard in particular), and VERIFY before production.\n'
         "----------------------------------------------------------------------------",
         file=sys.stderr,
     )
@@ -335,6 +373,17 @@ def parse_args(argv=None) -> argparse.Namespace:
         "--yes", "-y",
         action="store_true",
         help="skip the confirmation prompt.",
+    )
+    parser.add_argument(
+        "--update-existing-role",
+        action="store_true",
+        help=(
+            "DANGEROUS. Allow changing a role that ALREADY exists: its trust "
+            "policy is replaced so BMA can assume it, the tag is added, and the "
+            "inline policy is written. Its other attached permissions are NOT "
+            "removed and will become usable by BMA sessions. Use only after "
+            "verifying you own the role and what it can do. Default: refuse."
+        ),
     )
     parser.add_argument(
         "--dry-run",
@@ -391,7 +440,7 @@ def main(argv=None) -> int:
             f"Inline policy {INLINE_POLICY_NAME} (attached to the session role):",
             file=sys.stderr,
         )
-        print(_dumps(session_policy(model, runtime_arn)), file=sys.stderr)
+        print(_dumps(session_policy(model, runtime_arn, account)), file=sys.stderr)
 
         print_caller_policies(account, role_name)
 
@@ -467,10 +516,11 @@ def main(argv=None) -> int:
         "\n".join(
             [
                 "",
-                "About to create (if it does not already exist):",
+                "About to create this role (an existing role is refused unless --update-existing-role):",
                 f"  Role name : {role_name}",
                 f"  Role ARN  : {role_arn}",
                 f"  Model     : {model}",
+                f"  Tag       : {ROLE_TAG['Key']}={ROLE_TAG['Value']}",
                 f"  Runtime   : {runtime_arn}",
                 "",
                 "Trust policy:",
@@ -481,7 +531,7 @@ def main(argv=None) -> int:
     print(_dumps(trust_policy(account_id, region)), file=sys.stderr)
     print("", file=sys.stderr)
     print(f"Inline policy ({INLINE_POLICY_NAME}):", file=sys.stderr)
-    print(_dumps(session_policy(model, runtime_arn)), file=sys.stderr)
+    print(_dumps(session_policy(model, runtime_arn, account_id)), file=sys.stderr)
 
     # Confirm unless --yes.
     if not args.yes:
@@ -502,17 +552,37 @@ def main(argv=None) -> int:
             RoleName=role_name,
             AssumeRolePolicyDocument=json.dumps(trust_policy(account_id, region)),
             Description="Session role assumed by Bedrock Managed Agents (preview) for inference and AgentCore Runtime.",
+            Tags=[ROLE_TAG],
         )
         print("Role created.", file=sys.stderr)
     else:
-        print(f"Role {role_name} already exists; leaving its trust policy as-is.", file=sys.stderr)
+        # The role already exists. Changing it replaces its trust policy and
+        # leaves every other attached permission in place, which would hand
+        # those permissions to BMA sessions and can break whatever else uses
+        # the role (including anything built for the old bedrock-mantle endpoint). Refuse by default.
+        if not args.update_existing_role:
+            print(
+                f"Role {role_name} already exists, so nothing was changed.\n"
+                "Pick a new name with --role-name, or, after verifying you own "
+                "this role and what it can do (aws iam list-role-policies / "
+                "list-attached-role-policies), re-run with --update-existing-role "
+                "to replace its trust policy and add the tag.",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"Role {role_name} already exists; updating its trust policy and tag (--update-existing-role).", file=sys.stderr)
+        iam.update_assume_role_policy(
+            RoleName=role_name,
+            PolicyDocument=json.dumps(trust_policy(account_id, region)),
+        )
+        iam.tag_role(RoleName=role_name, Tags=[ROLE_TAG])
         print(f"Updating/ensuring the inline policy {INLINE_POLICY_NAME}.", file=sys.stderr)
 
     print(f"Putting inline policy {INLINE_POLICY_NAME} on {role_name}...", file=sys.stderr)
     iam.put_role_policy(
         RoleName=role_name,
         PolicyName=INLINE_POLICY_NAME,
-        PolicyDocument=json.dumps(session_policy(model, runtime_arn)),
+        PolicyDocument=json.dumps(session_policy(model, runtime_arn, account_id)),
     )
     print("Inline policy applied.", file=sys.stderr)
 

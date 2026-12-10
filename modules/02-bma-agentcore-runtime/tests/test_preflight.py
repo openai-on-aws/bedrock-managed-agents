@@ -14,9 +14,8 @@ least-privilege story the labs teach:
   2. the IAM scope matcher in preflight.py — exact Runtime match, so
      runtime/rt-1 never passes for runtime/rt-10, and a Deny wins over an
      Allow;
-  3. the profile-bound credential provider in bma_common.py — the bearer
-     token must be minted under the profile the user selected, not the
-     ambient default chain.
+  3. the role tag check in preflight.py — BMA only assumes roles tagged
+     ManagedAgentsExecutionRole=enabled, so a missing tag must FAIL.
 
 The production modules live in hyphenated directories (``02-bma-...``) that
 are not importable as packages, so we load them from their file paths.
@@ -74,9 +73,17 @@ def _build_openai_stub():
     return mod
 
 
+def _build_openai_providers_stub():
+    # bma_common does ``from openai.providers import bedrock``.
+    mod = types.ModuleType("openai.providers")
+    mod.bedrock = lambda **kwargs: kwargs
+    return mod
+
+
 # Must run BEFORE any production module is loaded below.
 _stub_module_if_missing("boto3", _build_boto3_stub)
 _stub_module_if_missing("openai", _build_openai_stub)
+_stub_module_if_missing("openai.providers", _build_openai_providers_stub)
 
 
 def _load(name, relpath):
@@ -95,8 +102,8 @@ bma_common = _load("bma_common", "bma_common.py")
 
 
 # A realistic, well-formed Runtime ARN used across the matcher tests.
-RT = "arn:aws:bedrock-agentcore:us-east-1:610137094485:runtime/ACRuntime1-F0fkky4I5Y"
-RT_OTHER = "arn:aws:bedrock-agentcore:us-east-1:610137094485:runtime/OtherRuntime-ZZ"
+RT = "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/ACRuntime1-F0fkky4I5Y"
+RT_OTHER = "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/OtherRuntime-ZZ"
 
 
 class RuntimeArnValidator(unittest.TestCase):
@@ -106,7 +113,7 @@ class RuntimeArnValidator(unittest.TestCase):
         m = role._runtime_arn_match(RT)
         self.assertIsNotNone(m)
         self.assertEqual(role._runtime_region(RT), "us-east-1")
-        self.assertEqual(role._runtime_account(RT), "610137094485")
+        self.assertEqual(role._runtime_account(RT), "123456789012")
 
     def test_accepts_govcloud_partition(self):
         arn = "arn:aws-us-gov:bedrock-agentcore:us-gov-west-1:123456789012:runtime/rt-1"
@@ -116,12 +123,12 @@ class RuntimeArnValidator(unittest.TestCase):
     def test_rejects_wildcard_in_id(self):
         self.assertIsNone(
             role._runtime_arn_match(
-                "arn:aws:bedrock-agentcore:us-east-1:610137094485:runtime/*"
+                "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/*"
             )
         )
         self.assertIsNone(
             role._runtime_arn_match(
-                "arn:aws:bedrock-agentcore:us-east-1:610137094485:runtime/rt-?"
+                "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/rt-?"
             )
         )
 
@@ -133,14 +140,14 @@ class RuntimeArnValidator(unittest.TestCase):
         )
         self.assertIsNone(
             role._runtime_arn_match(
-                "arn:aws:bedrock-agentcore:us-east-1:6101370944850000:runtime/rt-1"
+                "arn:aws:bedrock-agentcore:us-east-1:1234567890120000:runtime/rt-1"
             )
         )
 
     def test_rejects_wrong_service(self):
         self.assertIsNone(
             role._runtime_arn_match(
-                "arn:aws:bedrock:us-east-1:610137094485:runtime/rt-1"
+                "arn:aws:bedrock:us-east-1:123456789012:runtime/rt-1"
             )
         )
 
@@ -197,6 +204,20 @@ class RuntimeScopeMatcher(unittest.TestCase):
             preflight._stmt_resource_covers_runtime(_allow("x", child), RT), True
         )
 
+    def test_other_endpoint_does_not_cover(self):
+        # A grant on a different endpoint of THIS Runtime must not count: the
+        # labs invoke the DEFAULT endpoint.
+        other = f"{RT}/runtime-endpoint/prod"
+        self.assertIs(
+            preflight._stmt_resource_covers_runtime(_allow("x", other), RT), False
+        )
+
+    def test_endpoint_wildcard_covers_default(self):
+        wild = f"{RT}/runtime-endpoint/*"
+        self.assertIs(
+            preflight._stmt_resource_covers_runtime(_allow("x", wild), RT), True
+        )
+
     def test_different_runtime_does_not_cover(self):
         self.assertIs(
             preflight._stmt_resource_covers_runtime(_allow("x", RT_OTHER), RT),
@@ -206,8 +227,8 @@ class RuntimeScopeMatcher(unittest.TestCase):
     def test_prefix_collision_rt1_vs_rt10(self):
         # The headline bug: a startswith() match let the shorter ARN pass for
         # the longer one. rt-1 must NOT cover rt-10, and vice versa.
-        rt1 = "arn:aws:bedrock-agentcore:us-east-1:610137094485:runtime/rt-1"
-        rt10 = "arn:aws:bedrock-agentcore:us-east-1:610137094485:runtime/rt-10"
+        rt1 = "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/rt-1"
+        rt10 = "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/rt-10"
         self.assertIs(
             preflight._stmt_resource_covers_runtime(_allow("x", rt1), rt10), False
         )
@@ -241,10 +262,10 @@ class RuntimeScopeMatcher(unittest.TestCase):
 
     def test_inference_action_matcher(self):
         m = preflight._stmt_matches_inference
-        self.assertTrue(m(_allow("bedrock-mantle:CreateInference", "*")))
-        self.assertTrue(m(_allow("bedrock-mantle:*", "*")))
+        self.assertTrue(m(_allow("bedrock:InvokeModel", "*")))
+        self.assertTrue(m(_allow("bedrock:*", "*")))
         self.assertTrue(m(_allow("*", "*")))
-        self.assertFalse(m(_allow("bedrock-mantle:ListInferences", "*")))
+        self.assertFalse(m(_allow("bedrock:ListInferences", "*")))
 
     def test_deny_action_is_effect_agnostic(self):
         # The action matcher is effect-agnostic: it must report the action on a
@@ -255,78 +276,10 @@ class RuntimeScopeMatcher(unittest.TestCase):
         )
 
 
-class ProfileCredentialsProvider(unittest.TestCase):
-    """bma_common.py :: _ProfileCredentialsProvider binds the chosen profile.
-
-    The bearer token must be minted under the profile the user selected, not
-    the ambient default chain. We stub boto3 so no real credentials are
-    needed and assert the Session is built with the exact profile_name.
-    """
-
-    def _stub_boto3(self, creds):
-        captured = {}
-
-        class _Session:
-            def __init__(self, profile_name=None):
-                captured["profile_name"] = profile_name
-
-            def get_credentials(self):
-                return creds
-
-        stub = types.ModuleType("boto3")
-        stub.Session = _Session
-        return stub, captured
-
-    def test_binds_named_profile(self):
-        sentinel = object()
-        stub, captured = self._stub_boto3(sentinel)
-        saved = sys.modules.get("boto3")
-        sys.modules["boto3"] = stub
-        try:
-            provider = bma_common._ProfileCredentialsProvider("bma-test")
-            result = provider.load()
-        finally:
-            if saved is not None:
-                sys.modules["boto3"] = saved
-            else:
-                sys.modules.pop("boto3", None)
-        self.assertIs(result, sentinel)
-        self.assertEqual(captured["profile_name"], "bma-test")
-
-    def test_none_profile_uses_default_chain(self):
-        sentinel = object()
-        stub, captured = self._stub_boto3(sentinel)
-        saved = sys.modules.get("boto3")
-        sys.modules["boto3"] = stub
-        try:
-            provider = bma_common._ProfileCredentialsProvider(None)
-            provider.load()
-        finally:
-            if saved is not None:
-                sys.modules["boto3"] = saved
-            else:
-                sys.modules.pop("boto3", None)
-        self.assertIsNone(captured["profile_name"])
-
-    def test_missing_credentials_raises(self):
-        stub, _ = self._stub_boto3(None)  # get_credentials() -> None
-        saved = sys.modules.get("boto3")
-        sys.modules["boto3"] = stub
-        try:
-            provider = bma_common._ProfileCredentialsProvider("bma-test")
-            with self.assertRaises(RuntimeError):
-                provider.load()
-        finally:
-            if saved is not None:
-                sys.modules["boto3"] = saved
-            else:
-                sys.modules.pop("boto3", None)
-
-
 class _FakeIam:
     """A minimal stand-in for the boto3 IAM client used by check_iam_config.
 
-    It serves one role: a trust policy that Allows bedrock-mantle to assume it,
+    It serves one role: a trust policy that Allows bedrock to assume it,
     plus a single inline policy whose statements the test supplies. Only the
     three calls check_iam_config makes are implemented.
     """
@@ -335,18 +288,24 @@ class _FakeIam:
         "Statement": [
             {
                 "Effect": "Allow",
-                "Principal": {"Service": "bedrock-mantle.amazonaws.com"},
+                "Principal": {"Service": "bedrock.amazonaws.com"},
                 "Action": "sts:AssumeRole",
             }
         ]
     }
 
-    def __init__(self, role_name, statements):
+    def __init__(self, role_name, statements, tags=True):
         self._role_name = role_name
         self._doc = {"Statement": statements}
+        # BMA only assumes roles tagged ManagedAgentsExecutionRole=enabled.
+        self._tags = (
+            [{"Key": "ManagedAgentsExecutionRole", "Value": "enabled"}] if tags else []
+        )
 
     def get_role(self, RoleName):
-        return {"Role": {"AssumeRolePolicyDocument": self._TRUST}}
+        return {
+            "Role": {"AssumeRolePolicyDocument": self._TRUST, "Tags": self._tags}
+        }
 
     def list_role_policies(self, RoleName):
         return {"PolicyNames": ["BmaSession"]}
@@ -374,15 +333,15 @@ class _IamOnlyBoto3Stub(types.ModuleType):
         self.Session = _Session
 
 
-def _run_check_iam_config(statements, runtime_arn):
+def _run_check_iam_config(statements, runtime_arn, tags=True):
     """Drive preflight.check_iam_config against a fake IAM client, offline.
 
     Patches boto3 so the lazy ``import boto3`` inside check_iam_config picks up
     our fake, and ensures botocore.exceptions.ClientError is importable.
     Returns the resulting Check.
     """
-    role_arn = "arn:aws:iam::610137094485:role/BmaSessionRole-us-east-1"
-    fake = _FakeIam(role_arn.split("/")[-1], statements)
+    role_arn = "arn:aws:iam::123456789012:role/BmaSessionRole-us-east-1"
+    fake = _FakeIam(role_arn.split("/")[-1], statements, tags=tags)
 
     saved_boto3 = sys.modules.get("boto3")
     sys.modules["boto3"] = _IamOnlyBoto3Stub(fake)
@@ -431,7 +390,7 @@ class ConditionalDenyPrecedence(unittest.TestCase):
     """
 
     def _inference_allow(self):
-        return _allow("bedrock-mantle:CreateInference", "*")
+        return _allow("bedrock:InvokeModel", "*")
 
     def test_scoped_allow_plus_conditional_deny_reports_unknown(self):
         statements = [
@@ -468,6 +427,58 @@ class ConditionalDenyPrecedence(unittest.TestCase):
         check = _run_check_iam_config(statements, RT)
         self.assertEqual(check.status, preflight.CONFIRMED)
         self.assertIn("Denies bedrock-agentcore:InvokeAgentRuntime", check.detail)
+
+class RoleTagCheck(unittest.TestCase):
+    """preflight.check_iam_config :: BMA only assumes tagged roles."""
+
+    def test_missing_tag_fails(self):
+        statements = [_allow("bedrock:InvokeModel", "*")]
+        check = _run_check_iam_config(statements, RT, tags=False)
+        self.assertEqual(check.status, preflight.FAILED)
+        self.assertIn("ManagedAgentsExecutionRole", check.detail)
+
+    def test_tag_present_passes_tag_check(self):
+        statements = [_allow("bedrock:InvokeModel", "*")]
+        check = _run_check_iam_config(statements, RT, tags=True)
+        self.assertNotEqual(check.status, preflight.FAILED)
+
+class MissingDependencyDiagnostic(unittest.TestCase):
+    """preflight.py must run, and explain itself, when boto3/openai are absent.
+
+    Regression: preflight.py imported bma_common, which imported boto3 at load
+    time, so a bare interpreter crashed with ModuleNotFoundError before the
+    "re-run setup.py" diagnostic could print. We block both SDKs in a child
+    process (a None entry in sys.modules makes ``import`` raise ImportError).
+    """
+
+    _BLOCK = (
+        "import sys, runpy;"
+        "sys.modules['boto3']=None; sys.modules['openai']=None;"
+        "sys.modules['botocore']=None;"
+        "sys.argv=['preflight.py']+sys.argv[1:];"
+        "runpy.run_path(%r, run_name='__main__')"
+    )
+
+    def _run(self, *args):
+        import subprocess
+
+        code = self._BLOCK % str(_MODULE_DIR / "preflight.py")
+        return subprocess.run(
+            [sys.executable, "-c", code, *args],
+            capture_output=True, text=True, timeout=60,
+        )
+
+    def test_help_works_without_sdks(self):
+        r = self._run("--help")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("usage:", r.stdout)
+
+    def test_missing_sdk_reports_next_action(self):
+        r = self._run()
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertIn("NEXT ACTION", r.stdout)
+        self.assertIn("setup.py", r.stdout)
 
 
 if __name__ == "__main__":

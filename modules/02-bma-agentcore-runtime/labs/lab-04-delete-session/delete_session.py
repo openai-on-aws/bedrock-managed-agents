@@ -7,7 +7,7 @@ stop the rest. The process exits non-zero if any delete failed.
 
 Deleting a BMA session removes the session and its conversation history. It
 does NOT delete the AgentCore Runtime the session ran on (that is managed
-separately with the AgentCore CLI, e.g. `agentcore remove`), nor the
+separately with the AgentCore CLI, e.g. `agentcore remove all --yes`, then `agentcore deploy --yes`), nor the
 BmaSessionRole-<region> IAM role, nor any customer-owned files or resources
 the agent may have touched — those are yours to manage separately.
 

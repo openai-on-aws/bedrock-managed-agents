@@ -188,7 +188,7 @@ The gate makes the result vary turn to turn. A `true` adds the item; a
 ```text
 # person A creates the gated list; the gate returns true, so the item is added
 Agent config: {
-  "model": "openai.gpt-5.6-luna",
+  "model": "global.openai.gpt-5.6-luna",
   "instructions": "You maintain a single shared to-do list ...",
   "tools": [
     {

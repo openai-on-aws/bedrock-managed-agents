@@ -1,6 +1,6 @@
 # Module 2 — BMA with AgentCore Runtime
 
-This module teaches the BMA (Bedrock Managed Agents, powered by OpenAI) session
+This module teaches the BMA (Bedrock Managed Agents for OpenAI) session
 workflow with an **AgentCore Runtime** as the execution environment
 (`environment: {"type": "aws_bedrock_agentcore", ...}`). Where Module 1 used
 `environment={"type": "none"}` — the agent reasoned and produced text but ran
@@ -8,12 +8,8 @@ nothing — here the agent runs in a **managed microVM** and can actually EXECUT
 commands against a workspace. That is the payoff: the agent does real work, and
 you can read back exactly what it ran as `command_execution` items.
 
-Two other things change from Module 1, both handled for you by
-`bma_common.py`:
+One other thing changes from Module 1, handled for you by `bma_common.py`:
 
-- **Auth is a bearer token.** Requests carry a short-lived token minted by
-  `aws-bedrock-token-generator` (from your AWS credential chain) instead of
-  SigV4-signing each call. There is still no OpenAI API key.
 - **The session role is `BmaSessionRole-<region>`.** Its inline `BmaSession`
   policy allows model inference AND the Runtime invoke actions
   (`bedrock-agentcore:InvokeAgentRuntime` / `StopRuntimeSession`).
@@ -26,9 +22,7 @@ Two other things change from Module 1, both handled for you by
 
 ## What this module covers
 
-Same session spine as Module 1, with three deliberate changes. Auth is a
-short-lived **bearer token** (minted by `aws-bedrock-token-generator` from your
-AWS credential chain) instead of SigV4 — still no OpenAI API key. The session
+Same session spine as Module 1, with two deliberate changes. The session
 role is **`BmaSessionRole-<region>`**, whose policy also allows the Runtime
 invoke actions. And the session's environment is now an **AgentCore Runtime** —
 a **managed microVM**: as the agent works, **BMA invokes the Runtime**
@@ -37,31 +31,39 @@ streams the command and its output **back to BMA**, and BMA records it on the
 session. So the items you read back include **`command_execution`** (the exact
 command plus its output), on top of `message` and `reasoning`.
 
-![BMA with an AgentCore Runtime environment: your agent client code starts or continues a session via the BMA session API using a bearer token; BMA assumes BmaSessionRole-<region> and runs model inference via Amazon Bedrock; BMA invokes the AgentCore Runtime (InvokeAgentRuntime), a managed microVM that executes commands in a workspace and streams the command and output back to BMA; BMA records items (message, reasoning, command_execution) on the durable server-side session, which the client reads back.](images/architecture.png)
+![BMA with an AgentCore Runtime environment: your agent client code starts or continues a session via the BMA session API using SigV4; BMA assumes BmaSessionRole-<region> and runs model inference via Amazon Bedrock; BMA invokes the AgentCore Runtime (InvokeAgentRuntime), a managed microVM that executes commands in a workspace and streams the command and output back to BMA; BMA records items (message, reasoning, command_execution) on the durable server-side session, which the client reads back.](images/architecture.png)
 
 ## Prerequisites
 
-Do the one-time setup in [00-prerequisites.md](00-prerequisites.md) — it has
-the full detail (the Runtime provisioning steps, the bearer-token vs SigV4
-difference, the four IAM identities, and least-privilege guidance). In short,
+Do the one-time setup in [00-prerequisites.md](00-prerequisites.md) — first
+**clone this repository** (see [Get the code](../../README.md#get-the-code)). It has
+the full detail (the Runtime provisioning steps, the four IAM identities, and least-privilege guidance). In short,
 from `modules/02-bma-agentcore-runtime`:
 
 ```bash
-# 1. Provision the Runtime via the AgentCore CLI tutorial (AWS owns this),
+# 1. Select your AWS profile FIRST, so every AWS call below uses it
+#    (it must resolve to an IAM role session, e.g. an SSO profile). If you did
+#    Module 1, also clear its role override (Windows: Remove-Item Env:BMA_INFERENCE_ROLE_ARN):
+export AWS_PROFILE=<your-aws-profile>
+unset BMA_INFERENCE_ROLE_ARN
+
+# 2. Provision the Runtime with the AgentCore CLI (see the prerequisites, §2),
 #    then export its ARN (the labs read it, and derive the Region from it):
 export BMA_RUNTIME_ARN=arn:aws:bedrock-agentcore:<region>:<account-id>:runtime/<runtime-id>
 
-# 2. Build the venv (macOS/Linux; on Windows use `python setup.py`) and activate it:
+# 3. Build the venv (macOS/Linux; on Windows use `python setup.py`) and activate it:
 python3 setup.py
 source .venv/bin/activate
 
-# 3. Create the session role and set your AWS profile:
-python scripts/create_session_role.py        # reads $BMA_RUNTIME_ARN
-export AWS_PROFILE=<your-aws-profile>
+# 4. Create the session role (reads $BMA_RUNTIME_ARN):
+python scripts/create_session_role.py --aws-profile "$AWS_PROFILE"
 
-# 4. Verify you're ready (read-only; reports CONFIRMED / UNVERIFIED / FAILED):
-python preflight.py
+# 5. Verify you're ready (read-only; reports CONFIRMED / UNVERIFIED / FAILED):
+python preflight.py --aws-profile "$AWS_PROFILE"
 ```
+
+When you are done, see [§8 Clean up](00-prerequisites.md#8-clean-up) to delete
+the sessions, the Runtime and the session role.
 
 ## Run convention
 

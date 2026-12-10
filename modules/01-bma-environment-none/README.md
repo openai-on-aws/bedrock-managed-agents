@@ -1,6 +1,6 @@
 # Module 1 — BMA with `environment=none`
 
-This module teaches the core BMA (Bedrock Managed Agents, powered by OpenAI)
+This module teaches the core BMA (Bedrock Managed Agents for OpenAI)
 session workflow using **no execution environment**
 (`environment: {"type": "none"}`). With `none`, the agent reasons and calls
 model inference (and, in the stretch lab, remote MCP tools) — there is no
@@ -27,8 +27,10 @@ session role) and records the result as an `mcp_call` item.
 
 ## Prerequisites
 
-Do the one-time setup first: install Python 3.12+ and the AWS CLI v2, configure
-AWS credentials, and create the session role. The full walkthrough — including
+Do the one-time setup first: **clone this repository** (see
+[Get the code](../../README.md#get-the-code)), install Python 3.12+ and the AWS
+CLI v2, configure AWS credentials, and create the session role. The full
+walkthrough — including
 the three IAM identities and least-privilege guidance — is in
 [00-prerequisites.md](00-prerequisites.md).
 
@@ -79,7 +81,7 @@ new terminal with `source .venv/bin/activate`, or `.\.venv\Scripts\Activate.ps1`
 on Windows), run the lab script directly. There are no per-lab wrapper scripts.
 
 ```bash
-python labs/lab-01-create-session/create_session.py "Hello, BMA!"
+python labs/lab-01-create-session/create_session.py "Hello, BMA\!"
 ```
 
 Each lab script imports the shared `bma_common.py` from the module root
@@ -93,7 +95,7 @@ Work through the labs in order; each one builds on the ideas before it.
 
 | # | Lab | What you learn |
 |---|---|---|
-| 01 | [lab-01-create-session](labs/lab-01-create-session/README.md) — `create_session.py` | Create a session, submit the first prompt, and stream the agent's output. |
+| 01 | [lab-01-create-session](labs/lab-01-create-session/README.md) — `create_session.py` | Create an agent with the `/agents` API, then a session from its `agent_id`, submit the first prompt, and stream the agent's output. |
 | 02 | [lab-02-interpret-results](labs/lab-02-interpret-results/README.md) — `interpret_results.py` | List a session's items and read the tagged-union result shape (messages, reasoning, tool calls). |
 | 03 | [lab-03-session-state](labs/lab-03-session-state/README.md) — `session_state.py` | Build a shared to-do list where several terminals add to the same session, showing durable, server-side state shared across users. |
 | 04 | [lab-04-list-sessions](labs/lab-04-list-sessions/README.md) — `list_sessions.py` | List sessions in the account/Region and read their status and metadata. |
