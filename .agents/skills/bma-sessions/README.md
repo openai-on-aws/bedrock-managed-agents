@@ -1,7 +1,7 @@
 # `bma-sessions` — Codex skill
 
 A [Codex](https://developers.openai.com/codex/) skill that lets you work with
-Amazon Bedrock Managed Agents (BMA, powered by OpenAI) sessions conversationally
+Amazon Bedrock Managed Agents for OpenAI (BMA) sessions conversationally
 — create, continue, inspect, list, and delete sessions — by driving the lab
 scripts in this repo. It covers **both** modules:
 
@@ -40,7 +40,7 @@ Each module is self-contained with its **own** venv, auth, and session role.
 **Module 2** (see [`modules/02-bma-agentcore-runtime/00-prerequisites.md`](../../../modules/02-bma-agentcore-runtime/00-prerequisites.md)):
 
 - An AgentCore Runtime already exists (provisioned via the AgentCore CLI) and you have its Runtime ARN — `export BMA_RUNTIME_ARN=<arn>`.
-- Module 2's own venv exists: `cd modules/02-bma-agentcore-runtime && python3 setup.py` (adds `aws-bedrock-token-generator` for bearer-token auth).
+- Module 2's own venv exists: `cd modules/02-bma-agentcore-runtime && python3 setup.py`.
 - The session role `BmaSessionRole-<region>` exists (`python scripts/create_session_role.py`).
 - A quick `python preflight.py` reports no FAILED checks.
 
@@ -147,7 +147,7 @@ Specifying options in natural language works too:
 
 - "…using AWS profile `bma-test`."
 - "…in region us-west-2."
-- "…with model `openai.gpt-5.6-luna`."
+- "…with model `global.openai.gpt-5.6-luna`."
 
 ## Notes
 

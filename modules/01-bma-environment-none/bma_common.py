@@ -9,20 +9,25 @@ consistent. It centralizes:
   * ``make_client`` — construct the OpenAI SDK client wired to BMA, and
   * ``resolve_role_arn`` — figure out which session role ARN to pass to BMA.
 
-BMA (powered by OpenAI) is in **public preview**: APIs, default models, and
+BMA (Amazon Bedrock Managed Agents for OpenAI) is in **public preview**: APIs, default models, and
 Region availability can change. See the docs:
 
   https://docs.aws.amazon.com/bedrock/latest/userguide/bedrock-managed-agents-openai.html
   https://docs.aws.amazon.com/bedrock/latest/userguide/bedrock-managed-agents-openai-sessions.html
 """
 
+from __future__ import annotations
+
 import argparse
 import os
 import sys
+from typing import TYPE_CHECKING
 
-import boto3
-from openai import OpenAI
-from openai.providers import bedrock
+# boto3 and openai are imported lazily, inside the functions that need them,
+# so importing this module (and preflight.py, --help, and the missing-
+# dependency diagnostic) works even before the SDKs are installed.
+if TYPE_CHECKING:
+    from openai import OpenAI
 
 # Regions where BMA is available during preview. We expose these as the
 # allowed choices for --region so a typo fails fast instead of hitting an
@@ -32,11 +37,16 @@ SUPPORTED_REGIONS = ("us-east-1", "us-west-2", "us-east-2")
 # Region used when --region is not given.
 DEFAULT_REGION = "us-east-1"
 
-# Default model BMA uses for inference. BMA is in public preview, so which
-# model ids are available depends on your Region and account; override with
-# --model if openai.gpt-5.6-luna is not enabled for you. (Model availability
-# is region/account dependent — list what your endpoint exposes if unsure.)
-DEFAULT_MODEL = "openai.gpt-5.6-luna"
+# BMA endpoint on the Amazon Bedrock service. SigV4, service "bedrock".
+BMA_BASE_URL = "https://bedrock.{region}.amazonaws.com/openai/v1"
+
+# Default model BMA uses for inference. On the bedrock endpoint a model is named
+# by its inference profile ID (geography prefix + model id): us.openai.gpt-5.4
+# (US Regions only) or global.openai.gpt-5.4 (any commercial Region). A
+# foundation model ID such as openai.gpt-5.4 is refused with a 400. BMA is in
+# public preview, so which models are available depends on your Region and
+# account; override with --model if this one is not enabled for you.
+DEFAULT_MODEL = "global.openai.gpt-5.6-luna"
 
 # A simple, general-purpose system instruction used by the labs that just
 # need the agent to answer. Labs that demonstrate a specific behavior
@@ -126,16 +136,31 @@ def connection_flags(args: argparse.Namespace) -> str:
 
 
 def make_client(region: str, aws_profile: str | None) -> OpenAI:
-    """Build an OpenAI client wired to the BMA ``bedrock-mantle`` endpoint.
+    """Build an OpenAI client wired to the BMA ``bedrock`` endpoint.
 
-    The ``bedrock`` provider resolves the regional ``bedrock-mantle`` endpoint
-    and SigV4-signs every request with your AWS credentials -- there is no
-    OpenAI API key involved. Passing ``profile`` pins which ~/.aws profile
-    signs the request instead of relying on whatever the default credential
-    chain resolves to (which can silently pick up a stale/expired "default"
-    profile).
+    Requests go to ``https://bedrock.<region>.amazonaws.com/openai/v1`` and are
+    SigV4-signed for the ``bedrock`` service with your AWS credentials -- there
+    is no OpenAI API key. The credentials must be an IAM ROLE session: an IAM
+    user, the account root, or a federated user is refused with 403. Passing
+    ``profile`` pins which ~/.aws profile signs the request instead of relying
+    on whatever the default credential chain resolves to (which can silently
+    pick up a stale/expired "default" profile).
+
+    ``endpoint="runtime"`` makes the SDK sign for the ``bedrock`` service (the
+    SDK's ``mantle`` endpoint signs for ``bedrock-mantle``); ``base_url`` then
+    points it at the BMA host instead of the ``bedrock-runtime`` one.
     """
-    return OpenAI(provider=bedrock(region=region, endpoint="mantle", profile=aws_profile))
+    from openai import OpenAI  # noqa: E402 — lazy; see top of file
+    from openai.providers import bedrock  # noqa: E402
+
+    return OpenAI(
+        provider=bedrock(
+            region=region,
+            endpoint="runtime",
+            base_url=BMA_BASE_URL.format(region=region),
+            profile=aws_profile,
+        )
+    )
 
 
 def resolve_role_arn(explicit_role_arn: str | None, aws_profile: str | None) -> str:
@@ -147,6 +172,8 @@ def resolve_role_arn(explicit_role_arn: str | None, aws_profile: str | None) -> 
     """
     if explicit_role_arn:
         return explicit_role_arn
+
+    import boto3  # noqa: E402 — lazy; see top of file
 
     session = boto3.Session(profile_name=aws_profile)
     account_id = session.client("sts").get_caller_identity()["Account"]

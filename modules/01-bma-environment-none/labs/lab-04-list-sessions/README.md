@@ -47,7 +47,7 @@ python labs/lab-04-list-sessions/list_sessions.py --json
 ```text
 SESSION_ID    STATUS   MODEL              LAST_ACTIVE_AT
 ----------------------------------------------------------------------
-sess_abc123   active   openai.gpt-5.6-luna  2026-10-07T18:42:11Z
+sess_abc123   active   global.openai.gpt-5.6-luna  2026-10-07T18:42:11Z
 
 1 session(s). Use --json for full details.
 ```

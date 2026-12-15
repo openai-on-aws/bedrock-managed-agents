@@ -7,24 +7,23 @@ consistent. It centralizes:
   * the Regions BMA supports during preview and the defaults we use,
   * the common CLI flags (``--region`` / ``--aws-profile`` / ``--role-arn``
     / ``--runtime``),
-  * ``make_client`` — construct the OpenAI SDK client wired to BMA using a
-    short-lived bearer token,
+  * ``make_client`` — construct the OpenAI SDK client wired to the BMA
+    ``bedrock`` endpoint (SigV4, service ``bedrock``),
   * ``agentcore_environment`` — the environment dict that runs the agent on an
     AgentCore Runtime, and
   * ``resolve_session_role_arn`` — figure out which session role ARN to pass
     to BMA.
 
-Module 2 differs from Module 1 (environment=none) in three ways:
+Module 2 differs from Module 1 (environment=none) in two ways:
 
   * ENVIRONMENT: the agent runs on an AgentCore Runtime (see
     ``agentcore_environment``) rather than ``{'type': 'none'}``.
-  * AUTH: requests carry a bearer token minted by
-    ``aws_bedrock_token_generator`` rather than SigV4-signed by the ``bedrock``
-    provider.
+  * (Both modules now authenticate the same way: SigV4 with an IAM role
+    session.)
   * SESSION ROLE: the default role is ``BmaSessionRole-<region>`` with an
     inline ``BmaSession`` policy that also allows the Runtime invoke actions.
 
-BMA (powered by OpenAI) is in **public preview**: APIs, default models, and
+BMA (Amazon Bedrock Managed Agents for OpenAI) is in **public preview**: APIs, default models, and
 Region availability can change. See the docs:
 
   https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-get-started-bma.html
@@ -32,12 +31,18 @@ Region availability can change. See the docs:
   https://docs.aws.amazon.com/bedrock/latest/userguide/bedrock-managed-agents-openai-sessions.html
 """
 
+from __future__ import annotations
+
 import argparse
 import os
 import sys
+from typing import TYPE_CHECKING
 
-import boto3
-from openai import OpenAI
+# boto3 and openai are imported lazily, inside the functions that need them,
+# so importing this module (and preflight.py, --help, and the missing-
+# dependency diagnostic) works even before the SDKs are installed.
+if TYPE_CHECKING:
+    from openai import OpenAI
 
 # Regions where BMA is available during preview. We expose these as the
 # allowed choices for --region so a typo fails fast instead of hitting an
@@ -47,11 +52,16 @@ SUPPORTED_REGIONS = ("us-east-1", "us-west-2", "us-east-2")
 # Region used when --region is not given.
 DEFAULT_REGION = "us-east-1"
 
-# Default model BMA uses for inference. BMA is in public preview, so which
-# model ids are available depends on your Region and account; override with
-# --model if openai.gpt-5.6-luna is not enabled for you. (Model availability
-# is region/account dependent — list what your endpoint exposes if unsure.)
-DEFAULT_MODEL = "openai.gpt-5.6-luna"
+# BMA endpoint on the Amazon Bedrock service. SigV4, service "bedrock".
+BMA_BASE_URL = "https://bedrock.{region}.amazonaws.com/openai/v1"
+
+# Default model BMA uses for inference. On the bedrock endpoint a model is named
+# by its inference profile ID (geography prefix + model id): us.openai.gpt-5.4
+# (US Regions only) or global.openai.gpt-5.4 (any commercial Region). A
+# foundation model ID such as openai.gpt-5.4 is refused with a 400. BMA is in
+# public preview, so which models are available depends on your Region and
+# account; override with --model if this one is not enabled for you.
+DEFAULT_MODEL = "global.openai.gpt-5.6-luna"
 
 # A simple, general-purpose system instruction used by the labs that just
 # need the agent to answer. Labs that demonstrate a specific behavior define
@@ -167,63 +177,31 @@ def connection_flags(args: argparse.Namespace) -> str:
     return (" " + " ".join(parts)) if parts else ""
 
 
-class _ProfileCredentialsProvider:
-    """Adapter so ``provide_token`` mints the token under a chosen profile.
-
-    ``provide_token`` accepts an ``aws_credentials_provider`` and calls
-    ``.load()`` on it to get botocore ``Credentials``; without one it falls
-    back to the ambient default chain. We wrap a profile-bound
-    ``boto3.Session`` so the bearer token is minted as the SAME identity that
-    ``--aws-profile`` selects for the STS/IAM calls — not whatever the ambient
-    chain happens to resolve. ``.load()`` is resolved lazily (on first token
-    mint) and the credentials object refreshes itself as the SDK re-mints.
-    """
-
-    def __init__(self, aws_profile: str | None):
-        self._aws_profile = aws_profile
-
-    def load(self):
-        import boto3  # noqa: E402 — lazy; only needed on an actual client build
-
-        creds = boto3.Session(profile_name=self._aws_profile).get_credentials()
-        if creds is None:
-            raise RuntimeError(
-                "No AWS credentials found for "
-                + (f"profile {self._aws_profile!r}" if self._aws_profile
-                   else "the default credential chain")
-                + ". Set --aws-profile / AWS_PROFILE or configure credentials."
-            )
-        return creds
-
-
 def make_client(region: str, aws_profile: str | None = None) -> OpenAI:
-    """Build an OpenAI client wired to BMA using a short-lived bearer token.
+    """Build an OpenAI client wired to the BMA ``bedrock`` endpoint.
 
-    Module 2 authenticates with a bearer token minted by
-    ``aws_bedrock_token_generator.provide_token`` rather than SigV4-signing
-    each request (Module 1's ``bedrock`` provider). There is still no OpenAI
-    API key.
+    Requests go to ``https://bedrock.<region>.amazonaws.com/openai/v1`` and are
+    SigV4-signed for the ``bedrock`` service with your AWS credentials -- there
+    is no OpenAI API key. The credentials must be an IAM ROLE session: an IAM
+    user, the account root, or a federated user is refused with 403. Passing
+    ``profile`` pins which ~/.aws profile signs the request instead of relying
+    on whatever the default credential chain resolves to (which can silently
+    pick up a stale/expired "default" profile).
 
-    The token is minted under the SAME identity ``--aws-profile`` selects: we
-    pass ``provide_token`` an ``aws_credentials_provider`` bound to a
-    profile-scoped ``boto3.Session``, instead of letting it fall back to the
-    ambient default chain. This keeps the token identity consistent with the
-    role-resolution / preflight STS calls (which also honor the profile) — so a
-    profile that differs from the ambient ``AWS_PROFILE`` can't silently mint
-    the token as the wrong account. When no profile is given, the behavior is
-    the ordinary default chain. Passing ``api_key`` a callable lets the SDK
-    re-mint a fresh token when the previous one expires.
-
-    ``provide_token`` is imported lazily, INSIDE this function, so that
-    ``py_compile`` and ``--help`` work even when aws-bedrock-token-generator is
-    not installed; only an actual client build requires the package.
+    ``endpoint="runtime"`` makes the SDK sign for the ``bedrock`` service (the
+    SDK's ``mantle`` endpoint signs for ``bedrock-mantle``); ``base_url`` then
+    points it at the BMA host instead of the ``bedrock-runtime`` one.
     """
-    from aws_bedrock_token_generator import provide_token  # noqa: E402 — lazy import
+    from openai import OpenAI  # noqa: E402 — lazy; see top of file
+    from openai.providers import bedrock  # noqa: E402
 
-    provider = _ProfileCredentialsProvider(aws_profile)
     return OpenAI(
-        api_key=lambda: provide_token(region=region, aws_credentials_provider=provider),
-        base_url=f"https://bedrock-mantle.{region}.api.aws/openai/v1",
+        provider=bedrock(
+            region=region,
+            endpoint="runtime",
+            base_url=BMA_BASE_URL.format(region=region),
+            profile=aws_profile,
+        )
     )
 
 
@@ -276,6 +254,8 @@ def resolve_session_role_arn(
             "(arn:aws:bedrock-agentcore:<region>:<account-id>:runtime/<id>) so "
             "the Region can be derived."
         )
+
+    import boto3  # noqa: E402 — lazy; see top of file
 
     session = boto3.Session(profile_name=aws_profile)
     account_id = session.client("sts").get_caller_identity()["Account"]

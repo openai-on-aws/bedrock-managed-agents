@@ -6,7 +6,7 @@ text), here the agent runs on an **AgentCore Runtime** — a managed microVM —
 so it can actually EXECUTE commands against a workspace. It does the smallest
 useful thing end to end:
 
-  1. build the client (bearer-token auth, no OpenAI API key),
+  1. build the client (SigV4 auth, no OpenAI API key),
   2. create a session whose environment is the AgentCore Runtime you name
      with --runtime (``environment=bma_common.agentcore_environment(...)``),
   3. submit the first prompt as that session's first turn, and
@@ -52,7 +52,7 @@ import bma_common  # noqa: E402 — must come after the sys.path shim above
 # labs and live in bma_common.py:
 #   bma_common.DEFAULT_MODEL                 — default inference model
 #   bma_common.DEFAULT_INSTRUCTIONS          — the "concise assistant" instructions
-#   bma_common.make_client(region, profile)  — bearer-token OpenAI client
+#   bma_common.make_client(region, profile)  — SigV4-signed OpenAI client
 #   bma_common.resolve_session_role_arn(...)  — the BmaSessionRole-<region> ARN
 #   bma_common.agentcore_environment(arn)    — the aws_bedrock_agentcore env dict
 #   bma_common.drain_turn(client, session_id) — stream a turn to completion
@@ -134,9 +134,9 @@ def main(argv=None) -> int:
             file=sys.stderr,
         )
 
-    # make_client wires the OpenAI SDK to the regional bedrock-mantle endpoint
-    # and authenticates with a short-lived bearer token minted from your AWS
-    # credentials — no OpenAI API key.
+    # make_client wires the OpenAI SDK to the regional bedrock endpoint
+    # (https://bedrock.<region>.amazonaws.com/openai/v1) and SigV4-signs every
+    # request with your AWS credentials (an IAM role session) — no OpenAI API key.
     client = bma_common.make_client(region, args.aws_profile)
 
     # The IAM role BMA assumes to run inference AND to invoke the Runtime.
